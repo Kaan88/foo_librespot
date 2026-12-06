@@ -10,7 +10,10 @@
 #include <SDK/console.h>
 #include <SDK/http_client.h>
 
+#include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -43,10 +46,169 @@ void start_bridge(abort_callback& aborter) {
 	flp::bridge_process::instance().ensure_running(flp::make_cancel(aborter));
 }
 
+namespace fs = std::filesystem;
+
+// On-disk side of the art cache, so a fresh foobar2000 session doesn't fetch
+// every cover again. Below <cache>\art:
+//   <fnv64 of URL>.img  one downloaded image; its write time = last use
+//   index.tsv           "t<TAB>track path<TAB>cover URL<TAB>artist URI" and
+//                       "a<TAB>artist URI<TAB>image URL" lines, appended
+// Spotify image URLs name immutable content, so entries never go stale; the
+// folder is only pruned for size and age, once per session.
+class art_disk {
+public:
+	static constexpr unsigned long long kMaxBytes = 256ull * 1024 * 1024;  // prune above...
+	static constexpr unsigned long long kPruneTo = 192ull * 1024 * 1024;   // ...down to this
+	static constexpr auto kMaxAge = std::chrono::hours(24 * 180);          // unused 180 days
+	static constexpr uintmax_t kMaxIndexBytes = 16u * 1024u * 1024u;
+
+	explicit art_disk(fs::path dir) : m_dir(std::move(dir)) {}
+
+	bool usable() const { return !m_dir.empty(); }
+
+	fs::path image_path(const std::string& url) const {
+		unsigned long long hash = 14695981039346656037ull;
+		for (const unsigned char c : url) { hash ^= c; hash *= 1099511628211ull; }
+		wchar_t name[32];
+		swprintf_s(name, L"%016llx.img", hash);
+		return m_dir / name;
+	}
+
+	album_art_data_ptr read_image(const std::string& url) const {
+		if (!usable()) return album_art_data_ptr();
+		const fs::path file = image_path(url);
+		HANDLE h = CreateFileW(file.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h == INVALID_HANDLE_VALUE) return album_art_data_ptr();
+		album_art_data_ptr result;
+		LARGE_INTEGER size{};
+		if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < 32ll * 1024 * 1024) {
+			std::vector<unsigned char> bytes(static_cast<size_t>(size.QuadPart));
+			DWORD got = 0;
+			if (ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr) &&
+				got == bytes.size()) {
+				result = album_art_data_impl::g_create(bytes.data(), bytes.size());
+				// Mark as used, so pruning removes the least recently used first.
+				FILETIME now;
+				GetSystemTimeAsFileTime(&now);
+				SetFileTime(h, nullptr, nullptr, &now);
+			}
+		}
+		CloseHandle(h);
+		return result;
+	}
+
+	void write_image(const std::string& url, const void* data, size_t size) const {
+		if (!usable()) return;
+		std::error_code ec;
+		fs::create_directories(m_dir, ec);
+		const fs::path file = image_path(url);
+		fs::path temp = file;
+		temp += L".tmp";
+		HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h == INVALID_HANDLE_VALUE) return;
+		DWORD written = 0;
+		const bool ok = WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) &&
+			written == size;
+		CloseHandle(h);
+		if (!ok || !MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+			DeleteFileW(temp.c_str());
+		}
+	}
+
+	// Calls on_track / on_artist for each index line. Returns the line count.
+	template <typename Track, typename Artist>
+	size_t load_index(Track on_track, Artist on_artist) const {
+		if (!usable()) return 0;
+		std::ifstream in(m_dir / L"index.tsv", std::ios::binary);
+		size_t lines = 0;
+		std::string line;
+		while (std::getline(in, line)) {
+			++lines;
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			std::vector<std::string> parts;
+			size_t start = 0;
+			for (;;) {
+				const size_t tab = line.find('\t', start);
+				parts.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+				if (tab == std::string::npos) break;
+				start = tab + 1;
+			}
+			if (parts.size() == 4 && parts[0] == "t" && !parts[1].empty()) on_track(parts[1], parts[2], parts[3]);
+			else if (parts.size() == 3 && parts[0] == "a" && !parts[1].empty()) on_artist(parts[1], parts[2]);
+		}
+		return lines;
+	}
+
+	void append_index(const std::string& line) const {
+		if (!usable() || line.find('\n') != std::string::npos || line.find('\r') != std::string::npos) return;
+		std::error_code ec;
+		fs::create_directories(m_dir, ec);
+		std::ofstream out(m_dir / L"index.tsv", std::ios::binary | std::ios::app);
+		out << line << '\n';
+	}
+
+	void rewrite_index(const std::vector<std::string>& lines) const {
+		if (!usable()) return;
+		const fs::path file = m_dir / L"index.tsv";
+		fs::path temp = file;
+		temp += L".tmp";
+		{
+			std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+			for (const std::string& line : lines) out << line << '\n';
+			if (!out) return;
+		}
+		if (!MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(temp.c_str());
+	}
+
+	uintmax_t index_bytes() const {
+		std::error_code ec;
+		const uintmax_t size = fs::file_size(m_dir / L"index.tsv", ec);
+		return ec ? 0 : size;
+	}
+
+	// Deletes images unused for kMaxAge, then the least recently used ones
+	// while the folder is above kMaxBytes, down to kPruneTo.
+	void prune() const {
+		if (!usable()) return;
+		struct entry { fs::path path; fs::file_time_type used; uintmax_t size; };
+		std::vector<entry> images;
+		unsigned long long total = 0;
+		const auto cutoff = fs::file_time_type::clock::now() - kMaxAge;
+		std::error_code ec;
+		for (fs::directory_iterator it(m_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+			std::error_code fileError;
+			if (!it->is_regular_file(fileError)) continue;
+			const fs::path& path = it->path();
+			if (path.extension() == L".tmp") { fs::remove(path, fileError); continue; }
+			if (path.extension() != L".img") continue;
+			const uintmax_t size = it->file_size(fileError);
+			const auto used = it->last_write_time(fileError);
+			if (fileError) continue;
+			if (used < cutoff) { fs::remove(path, fileError); continue; }
+			images.push_back({path, used, size});
+			total += size;
+		}
+		if (total <= kMaxBytes) return;
+		std::sort(images.begin(), images.end(),
+			[](const entry& a, const entry& b) { return a.used < b.used; });
+		for (const entry& image : images) {
+			if (total <= kPruneTo) break;
+			std::error_code removeError;
+			if (fs::remove(image.path, removeError)) total -= image.size;
+		}
+	}
+
+private:
+	fs::path m_dir;
+};
+
 // Shared by all extractor instances (every playlist row opens its own): the
 // downloaded images by URL, what each track's cover and artist are, and the
 // artists' image URLs. Function-local statics, so nothing is built during
-// DLL load; album_art_data_ptr is created on first use only.
+// DLL load; album_art_data_ptr is created on first use only. Backed by
+// art_disk, loaded on first use.
 class art_cache {
 public:
 	static art_cache& get() {
@@ -61,6 +223,7 @@ public:
 
 	bool find_track(const std::string& path, track_art& out) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		load_locked();
 		const auto it = m_tracks.find(path);
 		if (it == m_tracks.end()) return false;
 		out = it->second;
@@ -69,13 +232,18 @@ public:
 
 	void put_track(const std::string& path, const track_art& art) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		load_locked();
 		if (m_tracks.size() >= kMaxTracks) m_tracks.clear();
 		m_tracks[path] = art;
+		// A lookup that found nothing stays in memory only; next session retries it.
+		if (art.cover_url.empty() && art.artist_uri.empty()) return;
+		m_disk.append_index("t\t" + path + "\t" + art.cover_url + "\t" + art.artist_uri);
 	}
 
 	// Empty string cached = the artist has no image.
 	bool find_artist(const std::string& uri, std::string& url) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		load_locked();
 		const auto it = m_artists.find(uri);
 		if (it == m_artists.end()) return false;
 		url = it->second;
@@ -84,19 +252,34 @@ public:
 
 	void put_artist(const std::string& uri, const std::string& url) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		load_locked();
 		if (m_artists.size() >= kMaxArtists) m_artists.clear();
 		m_artists[uri] = url;
+		m_disk.append_index("a\t" + uri + "\t" + url);
 	}
 
 	album_art_data_ptr find_image(const std::string& url) {
-		std::lock_guard<std::mutex> lock(m_mutex);
-		const auto it = m_images.find(url);
-		if (it == m_images.end()) return album_art_data_ptr();
-		m_lru.splice(m_lru.begin(), m_lru, it->second.position);
-		return it->second.data;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			load_locked();
+			const auto it = m_images.find(url);
+			if (it != m_images.end()) {
+				m_lru.splice(m_lru.begin(), m_lru, it->second.position);
+				return it->second.data;
+			}
+		}
+		// Disk read outside the lock; other rows keep going meanwhile.
+		album_art_data_ptr data = m_disk.read_image(url);
+		if (data.is_valid()) remember_image(url, data);
+		return data;
 	}
 
 	void put_image(const std::string& url, const album_art_data_ptr& data) {
+		m_disk.write_image(url, data->get_ptr(), data->get_size());
+		remember_image(url, data);
+	}
+
+	void remember_image(const std::string& url, const album_art_data_ptr& data) {
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (m_images.count(url) != 0) return;
 		m_lru.push_front(url);
@@ -124,10 +307,49 @@ public:
 	}
 
 private:
+	art_cache() : m_disk(disk_dir()) {}
+
+	static fs::path disk_dir() {
+		const std::string base = flp::default_cache_dir();
+		if (base.empty()) return fs::path();
+		return fs::path(flp::wide_from_utf8(base)) / L"art";
+	}
+
+	// First use in a session: read the index, compact it if it has grown well
+	// past what it describes, and prune the images.
+	void load_locked() {
+		if (m_loaded) return;
+		m_loaded = true;
+		try {
+			const size_t lines = m_disk.load_index(
+				[this](const std::string& path, const std::string& cover, const std::string& artist) {
+					if (m_tracks.size() < kMaxTracks || m_tracks.count(path) != 0) m_tracks[path] = {cover, artist};
+				},
+				[this](const std::string& uri, const std::string& url) {
+					if (m_artists.size() < kMaxArtists || m_artists.count(uri) != 0) m_artists[uri] = url;
+				});
+			const size_t entries = m_tracks.size() + m_artists.size();
+			if (lines > entries + entries / 2 + 1000 || m_disk.index_bytes() > art_disk::kMaxIndexBytes) {
+				if (m_disk.index_bytes() > art_disk::kMaxIndexBytes) { m_tracks.clear(); m_artists.clear(); }
+				std::vector<std::string> out;
+				out.reserve(m_tracks.size() + m_artists.size());
+				for (const auto& [path, art] : m_tracks) out.push_back("t\t" + path + "\t" + art.cover_url + "\t" + art.artist_uri);
+				for (const auto& [uri, url] : m_artists) out.push_back("a\t" + uri + "\t" + url);
+				m_disk.rewrite_index(out);
+			}
+			m_disk.prune();
+		} catch (const std::exception& error) {
+			print_failure("album art cache", error.what());
+		}
+	}
+
 	static constexpr size_t kMaxImages = 96;
 	static constexpr size_t kMaxBytes = 48u * 1024u * 1024u;
-	static constexpr size_t kMaxTracks = 4096;
-	static constexpr size_t kMaxArtists = 1024;
+	static constexpr size_t kMaxTracks = 50000;
+	static constexpr size_t kMaxArtists = 10000;
+
+	art_disk m_disk;
+	bool m_loaded = false;
 	static constexpr long long kRetryMs = 5 * 60 * 1000;
 
 	struct image {
