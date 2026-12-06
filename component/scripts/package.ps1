@@ -59,19 +59,30 @@ if ($BridgeExe -and (Test-Path $BridgeExe)) {
 New-Item -ItemType Directory -Force $distDir | Out-Null
 if (Test-Path $zip) { Remove-Item -Force $zip }
 
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $stage,
-    $zip,
-    [System.IO.Compression.CompressionLevel]::Optimal,
-    $false)
+# Entries are added one by one with "/" separators. ZipFile.CreateFromDirectory
+# in Windows PowerShell 5 (.NET Framework) writes "x64\file", which foobar2000
+# does not recognise as its x64 folder: it then keeps the 32-bit DLL in the
+# root and 64-bit foobar2000 fails with "Not a valid Win32 application".
+$stageRoot = (Resolve-Path $stage).Path.TrimEnd('\') + '\'
+$archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+        $name = $_.FullName.Substring($stageRoot.Length).Replace('\', '/')
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive, $_.FullName, $name, [System.IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally {
+    $archive.Dispose()
+}
 
 Write-Host "Created $zip"
 Write-Host "Contents:"
-Add-Type -AssemblyName System.IO.Compression
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
 try {
     foreach ($entry in $archive.Entries) {
+        if ($entry.FullName.Contains('\')) { throw "Zip entry uses a backslash: $($entry.FullName)" }
         Write-Host ("  {0}  ({1} bytes)" -f $entry.FullName, $entry.Length)
     }
 } finally {
