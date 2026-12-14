@@ -4,8 +4,8 @@ github.com/cenkalti/backoff/v4 v4.3.0 h1:MyRJ/UdXutAwSAT+s3wNd7MfTIcy71VQueUuFK3
 github.com/cenkalti/backoff/v4 v4.3.0/go.mod h1:Y3VNntkOUPxTVeUxJ/G5vcM//AlwfmyYozVcomhLiZE=
 github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=
 github.com/coder/websocket v1.8.14/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-github.com/devgianlu/go-librespot v0.10.7 h1:/WEHO1Ntn+jRhCYKIYcYhq/uNkzc3Xct2R8jlt0BAlA=
-github.com/devgianlu/go-librespot v0.10.7/go.mod h1:cMlwmjic2xdB2/Exii8tgS1OpzHAi8g4+K+NlQD1YiY=
+github.com/devgianlu/go-librespot v0.10.8 h1:hmweMK069pTRm/t5CuOgs/ZnbEW6Ly4D6EdOoPzmsEQ=
+github.com/devgianlu/go-librespot v0.10.8/go.mod h1:cMlwmjic2xdB2/Exii8tgS1OpzHAi8g4+K+NlQD1YiY=
 github.com/devgianlu/shannon v0.0.0-20230613115856-82ec90b7fa7e h1:OoETp+L//8ZDtd5BWKaogHQjgA104yF4a2yqjfaG3mE=
 github.com/devgianlu/shannon v0.0.0-20230613115856-82ec90b7fa7e/go.mod h1:m5DMFz6BcaKJwxxPaSh9MxwPzK2GPSt1KRFC8Imf0ik=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/devgianlu/go-librespot v0.10.7
+	github.com/devgianlu/go-librespot v0.10.8
 	golang.org/x/sys v0.50.0
 	google.golang.org/protobuf v1.36.12
 )
