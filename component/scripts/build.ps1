@@ -39,15 +39,12 @@ if (-not $PlatformToolset) {
     $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
     $latest = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
     if ($latest) {
+        # MSVC 14.50 and later (14.51, 14.52, ...) ship with VS 2026 (v145);
+        # 14.3x and 14.4x are VS 2022 (v143).
         $parts = $latest.Name.Split(".")
-        $key = "$($parts[0]).$($parts[1])"
-        switch ($key) {
-            "14.5" { $PlatformToolset = "v145" }
-            "14.51" { $PlatformToolset = "v145" }
-            "14.4" { $PlatformToolset = "v143" }
-            "14.3" { $PlatformToolset = "v143" }
-            default { $PlatformToolset = "v143" }
-        }
+        $minor = [int]$parts[1]
+        if ($parts[0] -eq "14" -and $minor -ge 50) { $PlatformToolset = "v145" }
+        else { $PlatformToolset = "v143" }
     } else {
         $PlatformToolset = "v143"
     }
