@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the bridge implementation version reported by status.
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 // Error codes of the protocol.
 const (
