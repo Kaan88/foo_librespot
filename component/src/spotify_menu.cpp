@@ -33,6 +33,7 @@
 #include <SDK/popup_message.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -171,6 +172,75 @@ bool build_removal(metadb_handle_list_cref data, t_size playlist,
 	return !out.empty();
 }
 
+// What a Remove from Spotify playlist command removes, taken when its menu is
+// built (or at once for a keyboard shortcut).
+struct removal_snapshot {
+	bool valid = false;
+	t_size playlist = pfc::infinite_size;
+	std::string context;
+	std::vector<removal_target> targets;
+	std::string tracks_md5; // of the whole copy, when the targets were taken
+	std::string revision;   // the Spotify revision the copy was synced at (may be empty)
+	bool wrong_caller = false; // run from a menu or button that passes no playlist selection
+};
+
+std::string playlist_tracks_md5(t_size playlist);
+
+// Remove acts on the active playlist's selection, so only the caller that says
+// it passes that: caller_active_playlist_selection (caller_playlist is the
+// same GUID), which playlist views and keyboard shortcuts pressed in them
+// pass. Any other (the Playlist Manager, playlist tabs, the playing track, the
+// library, a panel or toolbar running the command for items of its own with
+// caller_undefined) would act on whatever the active playlist has selected.
+bool removal_caller_ok(const GUID& caller) {
+	return caller == contextmenu_item::caller_active_playlist_selection;
+}
+
+removal_snapshot snapshot_removal(metadb_handle_list_cref data, const GUID& caller) {
+	removal_snapshot out;
+	if (!removal_caller_ok(caller)) {
+		out.wrong_caller = true;
+		return out;
+	}
+	if (!active_spotify_playlist(out.playlist, out.context)) return out;
+	out.valid = build_removal(data, out.playlist, out.targets);
+	if (out.valid) {
+		out.tracks_md5 = playlist_tracks_md5(out.playlist);
+		flp::playlist_revision(out.playlist, out.revision);
+	}
+	return out;
+}
+
+// Main thread. The snapshot still describes its playlist: the same Spotify
+// playlist at that index with the same contents (a sync meanwhile can move a
+// duplicate into another one's old position).
+bool removal_still_current(const removal_snapshot& snapshot) {
+	if (!snapshot.valid) return false;
+	std::string context;
+	if (!flp::playlist_context(snapshot.playlist, context) || context != snapshot.context) return false;
+	return playlist_tracks_md5(snapshot.playlist) == snapshot.tracks_md5;
+}
+
+// Main thread. The tracks_md5 of a playlist (see PROTOCOL.md): the MD5 of its
+// items' paths, each followed by a newline. For a synced copy these are the
+// track URIs it holds, so the bridge can tell whether the copy's positions are
+// Spotify's current ones.
+std::string playlist_tracks_md5(t_size playlist) {
+	playlist_manager::ptr manager = playlist_manager::get();
+	auto hasher = hasher_md5::get();
+	hasher_md5_state state;
+	hasher->initialize(state);
+	const t_size count = manager->playlist_get_item_count(playlist);
+	for (t_size i = 0; i < count; ++i) {
+		metadb_handle_ptr handle;
+		const char* path = nullptr;
+		if (manager->playlist_get_item_handle(handle, playlist, i)) path = handle->get_path();
+		if (path != nullptr) hasher->process(state, path, strlen(path));
+		hasher->process(state, "\n", 1);
+	}
+	return hasher->get_result(state).asString().get_ptr();
+}
+
 std::string playlist_label(t_size playlist) {
 	pfc::string8 name;
 	if (playlist_manager::get()->playlist_get_name(playlist, name)) return name.get_ptr();
@@ -178,13 +248,23 @@ std::string playlist_label(t_size playlist) {
 }
 
 // Main thread. Removes the already-removed-on-Spotify tracks from the local
-// copy and stores the returned revision so the next sync does not re-add them.
+// copy, which `tracks_md5` describes as the removal saw it, and reads the
+// playlist again.
 void apply_removal(const std::string& context, const std::vector<flp::playlist_item_ref>& refs,
-	const std::string& revision) {
+	const std::string& revision, const std::string& tracks_md5) {
 	playlist_manager::ptr manager = playlist_manager::get();
 	const t_size playlist = flp::find_playlist_by_context(context);
 	if (playlist == pfc::infinite_size) {
 		show_message("The Spotify playlist is no longer linked to a foobar2000 playlist.", true);
+		return;
+	}
+	// A sync applied meanwhile (it may already hold the removal): the
+	// positions no longer say which items were removed. Read it again instead.
+	if (playlist_tracks_md5(playlist) != tracks_md5) {
+		flp::forget_playlist_revisions(playlist);
+		flp::sync_all_tracked_async(true);
+		log_line("removed " + plural(refs.size(), "track", "tracks") + " from \"" +
+			playlist_label(playlist) + "\" on Spotify; the playlist changed here meanwhile and is synced again");
 		return;
 	}
 
@@ -215,21 +295,36 @@ void apply_removal(const std::string& context, const std::vector<flp::playlist_i
 		show_message("The playlist is locked.", true);
 		return;
 	}
-	flp::set_playlist_revision(playlist, revision);
+	// Spotify's new revision also covers changes made elsewhere meanwhile,
+	// which this copy does not have: forget the stored revisions and read it
+	// again, instead of marking it current.
+	(void)revision;
+	flp::forget_playlist_revisions(playlist);
+	flp::sync_all_tracked_async(true);
 	log_line("removed " + plural(refs.size(), "track", "tracks") + " from \"" +
 		playlist_label(playlist) + "\" on Spotify");
 }
 
-void action_remove_from_playlist(metadb_handle_list_cref data) {
-	t_size playlist = pfc::infinite_size;
-	std::string context;
-	if (!active_spotify_playlist(playlist, context)) return;
-
-	std::vector<removal_target> targets;
-	if (!build_removal(data, playlist, targets)) {
-		show_message("Select the tracks in the synced Spotify playlist to remove.", true);
+// `account`: the account epoch the menu was shown under; `removal`: what it
+// showed (see snapshot_removal), a copy (the menu may go away meanwhile).
+void action_remove_from_playlist(const removal_snapshot removal, unsigned account) {
+	if (!removal.valid) {
+		show_message(removal.wrong_caller
+				? "Remove from Spotify playlist works on a playlist's selection: select the tracks in "
+				  "the synced Spotify playlist and use its right-click menu or a keyboard shortcut."
+				: "Select the tracks in the synced Spotify playlist to remove.",
+			true);
 		return;
 	}
+	static const char* const kChanged =
+		"The playlist changed since the menu was opened; nothing was removed.";
+	if (!removal_still_current(removal)) {
+		show_message(kChanged, true);
+		return;
+	}
+	const t_size playlist = removal.playlist;
+	const std::string context = removal.context;
+	const std::vector<removal_target>& targets = removal.targets;
 	const std::string name = playlist_label(playlist);
 	if (targets.size() > 1) {
 		const std::string message = "Remove " + std::to_string(targets.size()) + " tracks from \"" +
@@ -242,6 +337,15 @@ void action_remove_from_playlist(metadb_handle_list_cref data) {
 		query.icon = popup_message_v3::iconQuestion;
 		query.wndParent = core_api::get_main_window();
 		if (popup_message_v3::get()->show_query_modal(query) != popup_message_v3::buttonYes) return;
+		// A sync may have run while the question was open.
+		if (!removal_still_current(removal)) {
+			show_message(kChanged, true);
+			return;
+		}
+	}
+	if (account != flp::liked_cache_account()) {
+		show_message("The Spotify account changed; nothing was removed.", true);
+		return;
 	}
 
 	std::vector<flp::playlist_item_ref> refs;
@@ -249,26 +353,40 @@ void action_remove_from_playlist(metadb_handle_list_cref data) {
 	for (const removal_target& target : targets) {
 		refs.push_back(flp::playlist_item_ref{ target.uri, target.index });
 	}
+	// The copy's positions count its tracks only; the bridge uses them only
+	// while the copy (as the menu showed it, checked unchanged above)
+	// matches Spotify's tracks.
+	const std::string tracksMd5 = removal.tracks_md5;
+	const std::string copyRevision = removal.revision;
 
-	fb2k::splitTask([context, refs] {
+	fb2k::splitTask([context, refs, account, tracksMd5, copyRevision] {
 		std::string revision;
 		std::string error;
 		try {
 			flp::ensure_bridge_started(fb2k::mainAborter());
+			flp::require_account(account);
 			flp::bridge_client client;
-			revision = client.playlist_remove(context, refs, flp::app_cancel_token());
+			revision = client.playlist_remove_checked(context, refs, tracksMd5, copyRevision,
+				flp::app_cancel_token());
 		} catch (const flp::cancelled&) {
 			return;
 		} catch (const std::exception& failure) {
 			error = flp::user_error_message(failure);
+			// A bridge before 0.4.3 (another foobar2000's) does not know the
+			// checked removal, and must not get the copy's positions.
+			if (std::string(failure.what()).find("unknown op") != std::string::npos) {
+				error = "The running Spotify bridge is older than this component, so nothing was "
+						"removed. Close any other foobar2000 that uses Spotify, or restart this one, "
+						"and try again.";
+			}
 		}
-		fb2k::inMainThread([context, refs, revision, error] {
+		fb2k::inMainThread([context, refs, revision, error, tracksMd5] {
 			if (!error.empty()) {
 				log_line(error);
 				show_message(error, true);
 				return;
 			}
-			apply_removal(context, refs, revision);
+			apply_removal(context, refs, revision, tracksMd5);
 		});
 	});
 }
@@ -290,6 +408,7 @@ public:
 	// Saved state of a track: true when known and fresh.
 	bool saved_state(const std::string& uri, bool& saved) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		sync_account_locked();
 		const auto found = m_saved.find(uri);
 		if (found == m_saved.end() || clock_type::now() - found->second.when > kSavedTtl) {
 			return false;
@@ -298,18 +417,30 @@ public:
 		return true;
 	}
 
-	void set_saved(const std::vector<std::string>& uris, bool saved) {
+	// A save or unsave that succeeded. `account`: flp::liked_cache_account()
+	// when the request started; a result of an account logged out meanwhile
+	// is dropped. A lookup that started before it is dropped too.
+	void set_saved(const std::vector<std::string>& uris, bool saved, unsigned account) {
 		std::lock_guard<std::mutex> lock(m_mutex);
-		for (const std::string& uri : uris) m_saved[uri] = saved_entry{ saved, clock_type::now() };
+		sync_account_locked();
+		if (account != m_account) return;
+		const uint64_t change = ++m_changes;
+		for (const std::string& uri : uris) {
+			m_saved[uri] = saved_entry{ saved, clock_type::now() };
+			m_changedAt[uri] = change;
+		}
 	}
 
 	void refresh_saved_async(const std::string& uri) {
+		uint64_t started = 0;
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
 			if (m_savedInFlight.count(uri) != 0) return;
 			m_savedInFlight.insert(uri);
+			started = m_changes;
 		}
-		fb2k::splitTask([uri] {
+		const unsigned account = flp::liked_cache_account();
+		fb2k::splitTask([uri, account, started] {
 			std::vector<bool> flags;
 			try {
 				flp::ensure_bridge_started(fb2k::mainAborter());
@@ -320,15 +451,23 @@ public:
 			}
 			if (flp::app_is_quitting()) return;
 			menu_cache& cache = menu_cache::get();
-			if (!flags.empty()) cache.set_saved({ uri }, flags[0]);
 			std::lock_guard<std::mutex> lock(cache.m_mutex);
 			cache.m_savedInFlight.erase(uri);
+			cache.sync_account_locked();
+			// Read before a save or unsave of this track finished: that one
+			// is newer.
+			const auto changed = cache.m_changedAt.find(uri);
+			const bool superseded = changed != cache.m_changedAt.end() && changed->second > started;
+			if (!flags.empty() && account == cache.m_account && !superseded) {
+				cache.m_saved[uri] = saved_entry{ flags[0], clock_type::now() };
+			}
 		});
 	}
 
 	// Editable playlists from the last library call.
 	std::vector<editable_playlist> playlists(bool& loaded) {
 		std::lock_guard<std::mutex> lock(m_mutex);
+		sync_account_locked();
 		loaded = m_playlistsLoaded;
 		return m_playlists;
 	}
@@ -336,11 +475,13 @@ public:
 	void refresh_playlists_if_stale() {
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
+			sync_account_locked();
 			if (m_playlistsInFlight) return;
 			if (m_playlistsLoaded && clock_type::now() - m_playlistsWhen < kPlaylistsTtl) return;
 			m_playlistsInFlight = true;
 		}
-		fb2k::splitTask([] {
+		const unsigned account = flp::liked_cache_account();
+		fb2k::splitTask([account] {
 			std::vector<editable_playlist> found;
 			bool ok = false;
 			try {
@@ -359,7 +500,8 @@ public:
 			if (flp::app_is_quitting()) return;
 			menu_cache& cache = menu_cache::get();
 			std::lock_guard<std::mutex> lock(cache.m_mutex);
-			if (ok) {
+			cache.sync_account_locked();
+			if (ok && account == cache.m_account) {
 				cache.m_playlists = std::move(found);
 				cache.m_playlistsLoaded = true;
 				cache.m_playlistsWhen = clock_type::now();
@@ -373,9 +515,27 @@ private:
 		bool saved = false;
 		clock_type::time_point when;
 	};
+
+	// What is cached belongs to one account epoch (see liked_cache_account):
+	// after a logout or login it is dropped.
+	void sync_account_locked() {
+		const unsigned account = flp::liked_cache_account();
+		if (account == m_account) return;
+		m_account = account;
+		m_saved.clear();
+		m_changedAt.clear();
+		m_playlists.clear();
+		m_playlistsLoaded = false;
+	}
+
+	unsigned m_account = 0;
 	std::mutex m_mutex;
 	std::map<std::string, saved_entry> m_saved;
 	std::set<std::string> m_savedInFlight;
+	// Saves and unsaves so far, and the last one of each track (for lookups
+	// that started before it).
+	uint64_t m_changes = 0;
+	std::map<std::string, uint64_t> m_changedAt;
 	std::vector<editable_playlist> m_playlists;
 	bool m_playlistsLoaded = false;
 	bool m_playlistsInFlight = false;
@@ -384,16 +544,26 @@ private:
 
 // --- actions --------------------------------------------------------------------
 
-void action_save(const std::vector<std::string>& uris, bool save) {
-	run_bridge_task([uris, save](flp::bridge_client& client) {
+// `account`: the account epoch the menu was shown under.
+void action_save(const std::vector<std::string>& uris, bool save, unsigned account) {
+	run_bridge_task([uris, save, account](flp::bridge_client& client) {
+		// The bridge was started for this request: after a login meanwhile it
+		// is the next account's.
+		flp::require_account(account);
 		if (save) client.save(uris, flp::app_cancel_token());
 		else client.unsave(uris, flp::app_cancel_token());
-		menu_cache::get().set_saved(uris, save);
-		flp::liked_cache_note(uris, save); // %spotify_liked%
+		// A save that finished on the session of an account logged out
+		// meanwhile changes nothing here (no cache, no sync).
+		if (account != flp::liked_cache_account()) return;
+		menu_cache::get().set_saved(uris, save, account);
+		flp::liked_cache_note(uris, save, account); // %spotify_liked%
 		log_line(std::string(save ? "saved " : "removed ") + plural(uris.size(), "track", "tracks") +
 			(save ? " to Liked Songs" : " from Liked Songs"));
-		// Liked Songs playlists pick the change up now.
-		fb2k::inMainThread([] { flp::sync_all_tracked_async(); });
+		// Liked Songs playlists pick the change up now (unless the account
+		// changed before this runs).
+		fb2k::inMainThread([account] {
+			if (account == flp::liked_cache_account()) flp::sync_all_tracked_async();
+		});
 	});
 }
 
@@ -479,8 +649,9 @@ void action_radio(const std::vector<std::string>& uris) {
 }
 
 void action_add_to_playlist(const std::vector<std::string>& uris, const std::string& playlist,
-	const std::string& name) {
-	run_bridge_task([uris, playlist, name](flp::bridge_client& client) {
+	const std::string& name, unsigned account) {
+	run_bridge_task([uris, playlist, name, account](flp::bridge_client& client) {
+		flp::require_account(account);
 		client.playlist_add(playlist, uris, flp::app_cancel_token());
 		log_line("added " + plural(uris.size(), "track", "tracks") + " to \"" + name + "\"");
 		// A synced foobar2000 copy of that playlist picks the new tracks up now.
@@ -580,19 +751,13 @@ public:
 	double get_sort_priority() override { return 0; }
 
 	bool context_get_display(unsigned index, metadb_handle_list_cref data, pfc::string_base& out,
-		unsigned& flags, const GUID&) override {
+		unsigned& flags, const GUID& caller) override {
 		flags = 0;
 		const std::vector<std::string> uris = selected_track_uris(data);
 		if (uris.empty()) return false;
 		get_item_name(index, out);
 
-		if (index == item_remove_playlist) {
-			t_size playlist = pfc::infinite_size;
-			std::string context;
-			std::vector<removal_target> targets;
-			if (!active_spotify_playlist(playlist, context)) return false;
-			return build_removal(data, playlist, targets);
-		}
+		if (index == item_remove_playlist) return snapshot_removal(data, caller).valid;
 
 		if (index == item_save || index == item_unsave) {
 			if (uris.size() == 1) {
@@ -608,19 +773,64 @@ public:
 		return true;
 	}
 
-	void context_command(unsigned index, metadb_handle_list_cref data, const GUID&) override {
+	// Run without a menu (a keyboard shortcut, a toolbar button): for the
+	// current account and selection.
+	void context_command(unsigned index, metadb_handle_list_cref data, const GUID& caller) override {
+		run_command(index, data, flp::liked_cache_account(),
+			index == item_remove_playlist ? snapshot_removal(data, caller) : removal_snapshot());
+	}
+
+	// `account`: the account epoch the command is for (the one its menu was
+	// shown under); a command chosen after a login meanwhile is refused.
+	// `removal`: what Remove from Spotify playlist removes.
+	void run_command(unsigned index, metadb_handle_list_cref data, unsigned account,
+		const removal_snapshot& removal) {
 		const std::vector<std::string> uris = selected_track_uris(data);
 		if (uris.empty()) return;
 		switch (index) {
-		case item_save: action_save(uris, true); break;
-		case item_unsave: action_save(uris, false); break;
+		case item_save: action_save(uris, true, account); break;
+		case item_unsave: action_save(uris, false, account); break;
 		case item_album: action_open_album(uris); break;
 		case item_artist: action_open_artist(uris); break;
 		case item_radio: action_radio(uris); break;
 		case item_copy_link: action_copy_links(uris); break;
-		case item_remove_playlist: action_remove_from_playlist(data); break;
+		case item_remove_playlist: action_remove_from_playlist(removal, account); break;
 		default: break;
 		}
+	}
+
+private:
+	// One per menu shown (foobar2000 instantiates the items each time it
+	// builds a context menu): remembers the account the menu showed and, for
+	// Remove from Spotify playlist, the playlist and positions it showed.
+	class shown_node : public contextmenu_item_node_root_leaf {
+	public:
+		shown_node(spotify_menu_items* owner, unsigned index, unsigned account, removal_snapshot removal)
+			: m_owner(owner), m_index(index), m_account(account), m_removal(std::move(removal)) {}
+		bool get_display_data(pfc::string_base& out, unsigned& flags, metadb_handle_list_cref data,
+			const GUID& caller) override {
+			return data.get_count() > 0 && m_owner->context_get_display(m_index, data, out, flags, caller);
+		}
+		void execute(metadb_handle_list_cref data, const GUID&) override {
+			m_owner->run_command(m_index, data, m_account, m_removal);
+		}
+		bool get_description(pfc::string_base& out) override {
+			return m_owner->get_item_description(m_index, out);
+		}
+		GUID get_guid() override { return pfc::guid_null; }
+		bool is_mappable_shortcut() override { return true; }
+
+	private:
+		service_ptr_t<spotify_menu_items> m_owner;
+		unsigned m_index;
+		unsigned m_account;
+		removal_snapshot m_removal;
+	};
+
+	contextmenu_item_node_root* instantiate_item(unsigned index, metadb_handle_list_cref data,
+		const GUID& caller) override {
+		return new shown_node(this, index, flp::liked_cache_account(),
+			index == item_remove_playlist ? snapshot_removal(data, caller) : removal_snapshot());
 	}
 };
 
@@ -653,6 +863,8 @@ private:
 class add_to_playlist_root : public contextmenu_item_node_root_popup {
 public:
 	explicit add_to_playlist_root(const std::vector<std::string>& uris) {
+		// Taken first: the playlists listed are this account's or a later one's.
+		const unsigned account = flp::liked_cache_account();
 		bool loaded = false;
 		const std::vector<editable_playlist> playlists = menu_cache::get().playlists(loaded);
 		menu_cache::get().refresh_playlists_if_stale();
@@ -669,7 +881,7 @@ public:
 			const std::string uri = playlist.uri;
 			const std::string name = playlist.name.empty() ? uri : playlist.name;
 			m_children.push_back(std::make_unique<playlist_leaf>(name, 0u,
-				[uris, uri, name] { action_add_to_playlist(uris, uri, name); }));
+				[uris, uri, name, account] { action_add_to_playlist(uris, uri, name, account); }));
 		}
 	}
 

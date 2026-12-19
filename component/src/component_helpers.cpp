@@ -10,6 +10,8 @@
 #include <SDK/console.h>
 #include <SDK/core_api.h>
 #include <SDK/initquit.h>
+
+#include <system_error>
 #include <SDK/popup_message.h>
 
 #include <atomic>
@@ -136,10 +138,19 @@ void init_bridge_paths() {
 	});
 }
 
-bool apply_cache_setting(int cache_mb, bool clear_cache, config_result& out, std::string& error) {
+bool apply_cache_setting(int cache_mb, bool clear_cache, config_result& out, std::string& error,
+	bool* bridge_failed) {
 	init_bridge_paths();
+	if (bridge_failed != nullptr) *bridge_failed = false;
 	if (cache_mb >= 0) bridge_process::instance().set_cache_mb(cache_mb);
 	if (!bridge_process::instance().pipe_reachable(0)) {
+		if (bridge_process::instance().pipe_exists()) {
+			// A bridge is there but has no free pipe instance right now: it
+			// may be working on the cache.
+			if (bridge_failed != nullptr) *bridge_failed = true;
+			error = "the bridge is busy; try again in a moment";
+			return false;
+		}
 		// No bridge running: the next spawn gets --cache-mb, so only the
 		// clearing is left, which works on the folder directly.
 		return false;
@@ -148,28 +159,67 @@ bool apply_cache_setting(int cache_mb, bool clear_cache, config_result& out, std
 		bridge_client client;
 		out = client.config(cache_mb, clear_cache, cancel_token(), 1500, 30000);
 		return true;
-	} catch (const std::exception& failure) {
+	} catch (const bridge_error& failure) {
 		// An older bridge does not know the op; it keeps its old setting until
-		// it restarts.
+		// it restarts. Any other refusal comes from a bridge that may still
+		// be working on the cache.
+		const bool unknown_op = failure.code == "unsupported" || (failure.code == "bad_request" &&
+			std::string(failure.what()).find("unknown op") != std::string::npos);
+		if (!unknown_op && bridge_failed != nullptr) *bridge_failed = true;
+		// The bridge's own text: cache errors are about the local disk, not
+		// Spotify.
+		error = failure.what();
+		return false;
+	} catch (const std::exception& failure) {
+		// No answer in time (or the pipe broke): the bridge may still be
+		// working on the cache.
+		if (bridge_failed != nullptr) *bridge_failed = true;
 		error = failure.what();
 		return false;
 	}
 }
 
-bool log_out_spotify(std::string& error) {
+bool log_out_spotify(std::string& error, bool* login_ended) {
+	if (login_ended != nullptr) *login_ended = false;
+	// The account ends as the logout is sent (or the file deleted), not
+	// earlier: a logout refused before that (a busy bridge, %APPDATA% not
+	// set) keeps it. The bridge ends the login at once, before its reply
+	// (which waits for the file to be deleted), and a login completed
+	// meanwhile must not find this account's state still current. Cleared
+	// again below once the outcome is known.
 	bool done = false;
+	bool sent = false;
 	try {
 		init_bridge_paths();
 		if (bridge_process::instance().pipe_reachable(0)) {
+			sent = true;
+			liked_cache_clear();
 			bridge_client().logout(app_cancel_token());
 			done = true;
+		} else if (bridge_process::instance().pipe_exists()) {
+			// A bridge is running but has no free pipe instance right now:
+			// deleting the file under it would leave it logged in.
+			error = "the bridge is busy; try again in a moment";
+			return false;
 		}
 	} catch (const bridge_error& failure) {
 		// An older bridge has no logout op: fall back to deleting the file.
 		const bool unknown_op = failure.code == "bad_request" &&
 			std::string(failure.what()).find("unknown op") != std::string::npos;
 		if (failure.code != "unsupported" && !unknown_op) {
-			error = user_error_message(failure);
+			liked_cache_clear();
+			if (!failure.from_bridge) {
+				// A reply that could not be read: the logout may or may not
+				// have happened, so the liked tracks are fetched again.
+				error = user_error_message(failure);
+				return false;
+			}
+			// The bridge ends the login first and only then deletes the stored
+			// file (0.4.3+), so its error is about the file: the bridge's own
+			// text, without a "Spotify:" prefix. The liked tracks are of an
+			// account that is logged out.
+			if (login_ended != nullptr) *login_ended = true;
+			error = failure.what();
 			return false;
 		}
 	} catch (const cancelled&) {
@@ -178,6 +228,9 @@ bool log_out_spotify(std::string& error) {
 		error = "cancelled";
 		return false;
 	} catch (const std::exception& failure) {
+		// No reply (or the pipe broke) after the logout was sent: the bridge
+		// may have ended the login, so the liked tracks are fetched again.
+		if (sent) liked_cache_clear();
 		error = user_error_message(failure);
 		return false;
 	}
@@ -189,13 +242,17 @@ bool log_out_spotify(std::string& error) {
 			error = "%APPDATA% is not set";
 			return false;
 		}
-		const std::filesystem::path file =
-			std::filesystem::path(std::wstring(buffer, length)) / L"foo_librespot" / L"credentials.json";
-		std::error_code ec;
-		std::filesystem::remove(file, ec);
-		if (ec) {
-			error = "Could not delete the stored login: " + ec.message();
-			return false;
+		const std::wstring file = std::wstring(buffer, length) + L"\\foo_librespot\\credentials.json";
+		// DeleteFileW, not std::filesystem::remove: that counts an unreachable
+		// network path as "already gone". Only a missing file or folder is.
+		liked_cache_clear();
+		if (!DeleteFileW(file.c_str())) {
+			const DWORD code = GetLastError();
+			if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
+				error = "Could not delete the stored login: " +
+					std::system_category().message(static_cast<int>(code));
+				return false;
+			}
 		}
 	}
 	liked_cache_clear();
@@ -210,32 +267,94 @@ std::string default_cache_dir() {
 	return utf8_from_wide(std::wstring(buffer, length) + L"\\foo_librespot\\cache");
 }
 
-long long cache_folder_bytes(const std::string& cache_dir) {
-	if (cache_dir.empty()) return 0;
+namespace {
+
+// The folder holding the cached files, below `cache_dir`. `exists` is false
+// when there is none yet; false with `error` set when it cannot be used: no
+// folder known, unreadable, or not a plain folder. A link or junction there
+// (a cache moved by hand) is not followed, as in the bridge: nothing behind
+// it is deleted or counted.
+bool cache_audio_dir(const std::string& cache_dir, std::filesystem::path& out, bool& exists,
+	std::string& error) {
 	namespace fs = std::filesystem;
+	exists = false;
+	if (cache_dir.empty()) {
+		error = "the cache folder is unknown (%LOCALAPPDATA% is not set)";
+		return false;
+	}
+	const fs::path audio = fs::path(wide_from_utf8(cache_dir)) / L"audio";
+	// Win32 directly: the attributes of the entry itself (a link is not
+	// followed), and only "not found" means missing (std::filesystem also
+	// counts an unreachable network path as missing).
+	const DWORD attributes = GetFileAttributesW(audio.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES) {
+		const DWORD code = GetLastError();
+		if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true; // nothing cached
+		error = "the cache folder cannot be read: " + std::system_category().message(static_cast<int>(code));
+		return false;
+	}
+	if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+		error = "the cache's audio folder is a link or junction, which the cache does not support; "
+				"nothing behind it is deleted";
+		return false;
+	}
+	if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+		error = "the cache's audio folder is not a folder";
+		return false;
+	}
+	out = audio;
+	exists = true;
+	return true;
+}
+
+} // namespace
+
+long long cache_folder_bytes(const std::string& cache_dir, bool* measured) {
+	namespace fs = std::filesystem;
+	if (measured != nullptr) *measured = false;
+	fs::path audio;
+	bool exists = false;
+	std::string error;
+	if (!cache_audio_dir(cache_dir, audio, exists, error)) return 0;
+	if (measured != nullptr) *measured = true;
+	if (!exists) return 0; // a missing folder is an empty cache
 	std::error_code ec;
 	long long total = 0;
-	fs::recursive_directory_iterator it(fs::path(wide_from_utf8(cache_dir)) / L"audio",
-		fs::directory_options::skip_permission_denied, ec);
+	fs::recursive_directory_iterator it(audio, ec);
 	for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
 		std::error_code fileError;
 		if (it->is_regular_file(fileError)) {
 			const auto size = it->file_size(fileError);
 			if (!fileError) total += static_cast<long long>(size);
 		}
+		// A file that vanished meanwhile is not cached any more; any other
+		// error leaves the total short.
+		if (fileError && fileError != std::errc::no_such_file_or_directory && measured != nullptr) {
+			*measured = false;
+		}
 	}
+	if (ec && measured != nullptr) *measured = false;
 	return total;
 }
 
 bool clear_cache_folder(const std::string& cache_dir, std::string& error) {
-	if (cache_dir.empty()) return true;
 	namespace fs = std::filesystem;
+	fs::path audio;
+	bool exists = false;
+	if (!cache_audio_dir(cache_dir, audio, exists, error)) return false;
+	if (!exists) return true; // nothing cached
+	// What is inside goes; the folder itself stays.
 	std::error_code ec;
-	const fs::path audio = fs::path(wide_from_utf8(cache_dir)) / L"audio";
-	if (!fs::exists(audio, ec)) return true;
-	fs::remove_all(audio, ec);
-	if (ec) {
-		error = ec.message();
+	std::string firstError;
+	fs::directory_iterator it(audio, ec);
+	for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+		std::error_code removeError;
+		fs::remove_all(it->path(), removeError);
+		if (removeError && firstError.empty()) firstError = removeError.message();
+	}
+	if (ec && firstError.empty()) firstError = ec.message();
+	if (!firstError.empty()) {
+		error = firstError;
 		return false;
 	}
 	return true;

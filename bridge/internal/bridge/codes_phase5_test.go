@@ -54,8 +54,18 @@ func TestConfigRequestParsing(t *testing.T) {
 		req.CacheMB == nil || *req.CacheMB != 1024 || !req.ClearCache {
 		t.Errorf("request = %+v, %v", req, err)
 	}
-	raw, _ := json.Marshal(configResponse{OK: true, CacheMB: 1024, CacheDir: `C:\c`, CacheBytes: 5})
+	five, zero := int64(5), int64(0)
+	raw, _ := json.Marshal(configResponse{OK: true, CacheMB: 1024, CacheDir: `C:\c`, CacheBytes: &five})
 	if string(raw) != `{"ok":true,"cache_mb":1024,"cache_dir":"C:\\c","cache_bytes":5}` {
+		t.Errorf("reply = %s", raw)
+	}
+	// An empty cache is measured as 0; a debug-only reply leaves it out.
+	raw, _ = json.Marshal(configResponse{OK: true, CacheBytes: &zero})
+	if string(raw) != `{"ok":true,"cache_mb":0,"cache_dir":"","cache_bytes":0}` {
+		t.Errorf("reply = %s", raw)
+	}
+	raw, _ = json.Marshal(configResponse{OK: true, Debug: true})
+	if string(raw) != `{"ok":true,"cache_mb":0,"cache_dir":"","debug":true}` {
 		t.Errorf("reply = %s", raw)
 	}
 }

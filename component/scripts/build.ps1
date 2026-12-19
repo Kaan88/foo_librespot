@@ -37,14 +37,23 @@ if (-not (Test-Path $msbuild)) { throw "MSBuild not found at $msbuild" }
 
 if (-not $PlatformToolset) {
     $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
-    $latest = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+    # Version folders only (14.52.37025), newest by version, not by name:
+    # "14.9" sorts after "14.52" as text.
+    $parsed = $null
+    $latest = Get-ChildItem $msvcRoot -Directory |
+        Where-Object { [version]::TryParse($_.Name, [ref]$parsed) } |
+        Sort-Object { [version]$_.Name } -Descending |
+        Select-Object -First 1
     if ($latest) {
-        # MSVC 14.50 and later (14.51, 14.52, ...) ship with VS 2026 (v145);
-        # 14.3x and 14.4x are VS 2022 (v143).
-        $parts = $latest.Name.Split(".")
-        $minor = [int]$parts[1]
-        if ($parts[0] -eq "14" -and $minor -ge 50) { $PlatformToolset = "v145" }
-        else { $PlatformToolset = "v143" }
+        # MSVC 14.50 and later (14.51, 14.52, ...) ship with VS 2026 (v145),
+        # 14.3x and 14.4x with VS 2022 (v143), 14.2x with VS 2019 (v142) and
+        # 14.1x with VS 2017 (v141).
+        $version = [version]$latest.Name
+        if ($version -ge [version]"14.50") { $PlatformToolset = "v145" }
+        elseif ($version -ge [version]"14.30") { $PlatformToolset = "v143" }
+        elseif ($version -ge [version]"14.20") { $PlatformToolset = "v142" }
+        elseif ($version -ge [version]"14.10") { $PlatformToolset = "v141" }
+        else { throw "MSVC $($latest.Name) is too old to build foo_librespot" }
     } else {
         $PlatformToolset = "v143"
     }

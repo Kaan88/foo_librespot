@@ -53,6 +53,16 @@ bool playlist_context(t_size playlist, std::string& out);
 bool playlist_revision(t_size playlist, std::string& out);
 bool set_playlist_context(t_size playlist, const std::string& context_uri);
 bool set_playlist_revision(t_size playlist, const std::string& revision);
+// Forgets what the playlist's stored revisions say, so the next sync reads it
+// again and applies what Spotify has.
+void forget_playlist_revisions(t_size playlist);
+
+// Empty when the resolved context may be used for `target_uri`; for a Liked
+// Songs URI (spotify:user:<x>:collection) an error unless `resolved` is that
+// same account's (Liked Songs always resolve to the logged-in account's).
+std::string liked_songs_owner_error(const std::string& target_uri, const context_info& resolved);
+// A Liked Songs context URI (spotify:user:<name>:collection).
+bool is_liked_songs_uri(const std::string& uri);
 
 // Main thread. Synced playlists carry a playlist_lock that refuses adding,
 // removing, reordering and replacing items, so local edits are not silently

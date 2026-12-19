@@ -290,7 +290,9 @@ retry, once, with a fresh revision):
   delete).
 - `playlist_remove` validates every `{uri,index}` against the current contents
   and sends one REM per index, highest first, so a moved playlist answers
-  `bad_request` instead of removing the wrong track.
+  `bad_request` instead of removing the wrong track. `playlist_remove_checked`
+  (0.4.3) takes positions in the client's copy, named by its `tracks_md5`, and
+  refuses when the playlist differs from that copy.
 - Every write op has `dry_run`, which returns the request it would send.
 - `search` playlists come from `/searchview/km/v4/search/<query>` with
   `platform=WebPlayer&clientVersion=...` (without a client version the service

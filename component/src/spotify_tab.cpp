@@ -3,6 +3,7 @@
 #include "spotify_tab.h"
 
 #include "component_helpers.h"
+#include "liked_cache.h"
 #include "resource.h"
 #include "spotify_links.h"
 #include "spotify_playlists.h"
@@ -43,6 +44,7 @@ const GUID kSpotifyTabGuid = { 0xc8a54f61, 0x2b7d, 0x4e93, { 0x91, 0x0c, 0x5a, 0
 
 constexpr UINT kMsgRunSearch = WM_APP + 1;
 constexpr UINT kMsgClearSearch = WM_APP + 2;
+constexpr UINT kMsgAccountChanged = WM_APP + 3;
 constexpr UINT_PTR kTimerSingleClick = 1;
 constexpr UINT_PTR kTimerRetryLibrary = 2;
 constexpr int kSearchLimit = 25;
@@ -66,6 +68,8 @@ struct tree_node {
 	// only used to label the Follow/Unfollow entry when the bridge has not
 	// answered yet.
 	bool likely_followed = false;
+	// The account epoch (liked_cache_account) the node's data was read under.
+	unsigned account = 0;
 	bool editable = false;
 	bool expandable = false;
 	bool loaded = false;
@@ -403,9 +407,13 @@ private:
 		case kMsgRunSearch:
 			run_search();
 			return 0;
+		case kMsgAccountChanged:
+			reload_for_account();
+			return 0;
 		case kMsgClearSearch:
 			// Invalidate a search that is still in flight.
 			++m_state->search_generation;
+			m_search_running = false;
 			SetWindowTextW(m_search, L"");
 			if (m_has_search) {
 				m_has_search = false;
@@ -647,6 +655,7 @@ private:
 		node->item_kind = itemKind;
 		node->name = name;
 		node->expandable = expandable;
+		node->account = m_node_account;
 		node->id = ++m_next_node_id;
 
 		TVINSERTSTRUCTW insert = {};
@@ -702,7 +711,11 @@ private:
 	void rebuild_tree() {
 		clear_tree();
 
-		if (m_has_search) add_search_nodes();
+		if (m_has_search) {
+			m_node_account = m_search_account;
+			add_search_nodes();
+		}
+		m_node_account = m_library_account;
 
 		const bool hasLibrary = !m_library.empty();
 		if (!hasLibrary) {
@@ -883,6 +896,7 @@ private:
 		KillTimer(m_wnd, kTimerRetryLibrary);
 		const uint64_t generation = ++m_state->library_generation;
 		m_library_loading = true;
+		m_library_request_account = liked_cache_account();
 		m_library_state = library_snapshot::state_t::connecting;
 		m_library_error.clear();
 		set_status("Loading Spotify library\xE2\x80\xA6");
@@ -891,20 +905,45 @@ private:
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state,
 			[state, generation] { return state->library_generation.load() != generation; });
+		// The account the library is read for (see liked_cache_account): a
+		// logout or login meanwhile makes the result another account's.
+		const unsigned account = liked_cache_account();
 
-		fb2k::splitTask([state, generation, cancel] {
+		fb2k::splitTask([state, generation, cancel, account] {
 			library_snapshot snapshot;
 			try {
 				ensure_bridge_started(fb2k::mainAborter());
 				bridge_client client;
 				const bridge_status status = client.status(cancel, 5000, 15000);
-				if (!status.logged_in) {
+				if (!status.logged_in && status.state == "connecting") {
+					// 0.4.3: the stored login is still being read; ask again.
+					snapshot.state = library_snapshot::state_t::connecting;
+					snapshot.error = status.last_error;
+				} else if (!status.logged_in) {
 					snapshot.state = library_snapshot::state_t::not_logged_in;
 				} else if (status.state == "error") {
-					snapshot.state = library_snapshot::state_t::error;
-					snapshot.error = status.last_error.empty()
-						? "Spotify: the bridge reported an error. Click Refresh to retry."
-						: "Spotify: " + status.last_error;
+					// Asked anyway: a request that needs the session makes the
+					// bridge try again at once instead of after its back-off
+					// (up to 30 s), so Refresh works as soon as the network is
+					// back. Its own error is shown if that fails too. A library
+					// is shown only when the session is back: a bridge before
+					// 0.4.3 answers it from its cache (for 30 s) without one.
+					std::vector<library_section> sections = client.library(cancel);
+					const bridge_status after = client.status(cancel, 5000, 15000);
+					if (!after.logged_in) {
+						snapshot.state = library_snapshot::state_t::not_logged_in;
+					} else if (after.state == "connected") {
+						snapshot.sections = std::move(sections);
+						snapshot.state = library_snapshot::state_t::ok;
+					} else if (after.state == "error") {
+						snapshot.state = library_snapshot::state_t::error;
+						snapshot.error = after.last_error.empty()
+							? "Spotify: the bridge reported an error. Click Refresh to retry."
+							: "Spotify: " + after.last_error;
+					} else {
+						snapshot.state = library_snapshot::state_t::connecting;
+						snapshot.error = after.last_error;
+					}
 				} else if (status.state != "connected") {
 					snapshot.state = library_snapshot::state_t::connecting;
 					snapshot.error = status.last_error;
@@ -919,17 +958,29 @@ private:
 				snapshot.error = user_error_message(failure);
 			}
 
-			fb2k::inMainThread([state, generation, snapshot] {
+			fb2k::inMainThread([state, generation, snapshot, account] {
 				if (!state->alive.load() || state->owner == nullptr) return;
 				if (state->library_generation.load() != generation) return;
-				state->owner->on_library_loaded(snapshot);
+				if (account != liked_cache_account()) {
+					state->owner->request_library(); // read again for this account
+					return;
+				}
+				state->owner->on_library_loaded(snapshot, account);
 			});
 		});
 	}
 
-	void on_library_loaded(const library_snapshot& snapshot) {
+	// `account`: the epoch the snapshot was read under (checked current by the
+	// caller); its nodes are stamped with it.
+	void on_library_loaded(const library_snapshot& snapshot, unsigned account) {
 		m_library_loading = false;
 		m_library_state = snapshot.state;
+		if (m_library_account != account) {
+			// Shown so far: another account's library (kept while connecting
+			// only for the same account).
+			m_library.clear();
+			m_library_account = account;
+		}
 		switch (snapshot.state) {
 		case library_snapshot::state_t::ok:
 			m_library = snapshot.sections;
@@ -976,14 +1027,22 @@ private:
 			PostMessageW(m_wnd, kMsgClearSearch, 0, 0);
 			return;
 		}
+		start_search(query);
+	}
 
+	// Runs `query` (submitted from the search box, or the last one again).
+	void start_search(const std::string& query) {
+		m_search_query = query;
 		const uint64_t generation = ++m_state->search_generation;
+		m_search_running = true;
+		m_search_request_account = liked_cache_account();
 		set_status("Searching for \xE2\x80\x9C" + query + "\xE2\x80\x9D\xE2\x80\xA6");
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state,
 			[state, generation] { return state->search_generation.load() != generation; });
 
-		fb2k::splitTask([state, generation, query, cancel] {
+		const unsigned account = liked_cache_account();
+		fb2k::splitTask([state, generation, query, cancel, account] {
 			search_result result;
 			std::string error;
 			try {
@@ -996,16 +1055,18 @@ private:
 				error = user_error_message(failure);
 			}
 
-			fb2k::inMainThread([state, generation, result, error, query] {
+			fb2k::inMainThread([state, generation, result, error, query, account] {
 				if (!state->alive.load() || state->owner == nullptr) return;
 				if (state->search_generation.load() != generation) return;
-				state->owner->on_search_loaded(query, result, error);
+				state->owner->on_search_loaded(query, result, error, account);
 			});
 		});
 	}
 
 	void on_search_loaded(const std::string& query, const search_result& result,
-		const std::string& error) {
+		const std::string& error, unsigned account) {
+		m_search_running = false;
+		m_search_account = account;
 		m_searchResults = result;
 		m_search_error = error;
 		m_has_search = true;
@@ -1021,8 +1082,40 @@ private:
 	}
 
 	void open_item(const tree_node* node, bool play, bool force) {
-		if (node == nullptr || !is_openable_item(*node)) return;
+		if (node == nullptr || !is_openable_item(*node) || !node_is_current(node->account)) return;
 		open_target(node->uri, node->name, play, force);
+	}
+
+	// False when a node was read under another account than the current one
+	// (a logout or login since): its action is not done, and what the tree
+	// shows is read again. The reload is posted: this runs inside tree
+	// notifications, which must not rebuild the tree under themselves.
+	bool node_is_current(unsigned account) {
+		if (account == liked_cache_account()) return true;
+		PostMessageW(m_wnd, kMsgAccountChanged, 0, 0);
+		return false;
+	}
+
+	// Reads the library (unless a read for this account is running or done)
+	// and a search shown of another account again.
+	void reload_for_account() {
+		const unsigned account = liked_cache_account();
+		bool reading = m_library_loading && m_library_request_account == account;
+		if (!reading && m_library_account != account) {
+			request_library();
+			reading = true;
+		}
+		bool searching = m_search_running && m_search_request_account == account;
+		// Also a search still running for the previous account.
+		// The search last submitted, not what the box holds now.
+		if (!searching && !m_search_query.empty() &&
+			(m_search_running || (m_has_search && m_search_account != account))) {
+			start_search(m_search_query);
+			searching = true;
+		}
+		set_status(reading || searching
+			? "The Spotify account changed; reading it again\xE2\x80\xA6"
+			: "The Spotify account changed; the list was read again. Pick the item again.");
 	}
 
 	void open_target(const std::string& uri, const std::string& name, bool play, bool force) {
@@ -1077,27 +1170,34 @@ private:
 
 	// Resolves `uri` on a worker thread and appends every track to
 	// foobar2000's playback queue with preloaded metadata.
-	void queue_target(const std::string& uri, const std::string& name) {
+	void queue_target(const std::string& uri, const std::string& name, unsigned account) {
 		if (uri.empty()) return;
 		set_status("Adding " + name + " to the playback queue\xE2\x80\xA6");
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state);
-		fb2k::splitTask([state, uri, cancel] {
+		fb2k::splitTask([state, uri, cancel, account] {
 			resolve_result resolved;
 			std::string error;
 			try {
 				ensure_bridge_started(fb2k::mainAborter());
+				require_account(account);
 				bridge_client client;
 				resolved = client.resolve_context(uri, cancel);
-				if (resolved.tracks.empty()) error = "Spotify: no tracks found";
+				// Liked Songs resolve to the logged-in account's.
+				error = liked_songs_owner_error(uri, resolved.context);
+				if (error.empty() && resolved.tracks.empty()) error = "Spotify: no tracks found";
 			} catch (const cancelled&) {
 				return;
 			} catch (const std::exception& failure) {
 				error = user_error_message(failure);
 			}
 
-			fb2k::inMainThread([state, resolved, error] {
+			fb2k::inMainThread([state, resolved, error, account] {
 				if (!state->alive.load() || state->owner == nullptr) return;
+				if (error.empty() && account != liked_cache_account()) {
+					state->owner->report_error("Spotify: the account changed meanwhile; nothing was queued");
+					return;
+				}
 				if (!error.empty()) {
 					state->owner->report_error(error);
 					return;
@@ -1146,7 +1246,9 @@ private:
 		m_follow_inflight.insert(uri);
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state);
-		fb2k::splitTask([state, uri, cancel] {
+		const unsigned account = liked_cache_account();
+		const uint64_t started = m_follow_changes;
+		fb2k::splitTask([state, uri, cancel, account, started] {
 			bool following = false;
 			bool ok = false;
 			try {
@@ -1160,18 +1262,24 @@ private:
 			} catch (...) {
 				// The menu keeps using its likely label.
 			}
-			fb2k::inMainThread([state, uri, following, ok] {
+			fb2k::inMainThread([state, uri, following, ok, account, started] {
 				if (!state->alive.load() || state->owner == nullptr) return;
 				state->owner->m_follow_inflight.erase(uri);
-				if (ok) {
-					state->owner->m_follow_cache[uri] = follow_state{ following, GetTickCount64() };
+				state->owner->sync_follow_account();
+				// Read before a follow or unfollow of this item finished:
+				// that one is newer.
+				const auto& changedAt = state->owner->m_follow_changed_at;
+				const auto changed = changedAt.find(uri);
+				const bool superseded = changed != changedAt.end() && changed->second > started;
+				if (ok && account == liked_cache_account() && !superseded) {
+					state->owner->m_follow_cache[uri] = follow_state{ following, GetTickCount64(), started };
 				}
 			});
 		});
 	}
 
 	void set_follow_target(const std::string& uri, const std::string& name, const std::string& kind,
-		bool follow) {
+		bool follow, unsigned account) {
 		const bool album = kind == "album";
 		const std::string done = follow
 			? (album ? "Saved \"" + name + "\" to Your Library." : "Following " + name + ".")
@@ -1180,10 +1288,11 @@ private:
 
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state);
-		fb2k::splitTask([state, uri, cancel, follow, done] {
+		fb2k::splitTask([state, uri, cancel, follow, done, account] {
 			std::string error;
 			try {
 				ensure_bridge_started(fb2k::mainAborter());
+				require_account(account);
 				bridge_client client;
 				if (follow) client.follow({ uri }, cancel);
 				else client.unfollow({ uri }, cancel);
@@ -1193,33 +1302,39 @@ private:
 				error = user_error_message(failure);
 			}
 
-			fb2k::inMainThread([state, uri, follow, error, done] {
-				if (!state->alive.load() || state->owner == nullptr) return;
+			fb2k::inMainThread([state, uri, follow, error, done, account] {
+				if (!state->alive.load() || state->owner == nullptr) {
+					// Closed meanwhile: the other Spotify panels still learn of it.
+					if (error.empty() && account == liked_cache_account()) record_follow_change(uri);
+					return;
+				}
 				if (!error.empty()) {
 					state->owner->report_error(error);
 					return;
 				}
-				state->owner->m_follow_cache[uri] = follow_state{ follow, GetTickCount64() };
+				state->owner->sync_follow_account();
+				if (account == liked_cache_account()) state->owner->note_follow_change(uri, follow);
 				state->owner->request_library();
 				state->owner->set_status(done);
 			});
 		});
 	}
 
-	void new_playlist() {
+	void new_playlist(unsigned account) {
 		playlist_name_dialog dialog;
 		if (dialog.run(m_wnd, L"New playlist", std::string()) != IDOK) return;
 		const std::string name = trim(dialog.text);
-		if (name.empty()) return;
+		if (name.empty() || !node_is_current(account)) return;
 		set_status("Creating the playlist\xE2\x80\xA6");
 
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state);
-		fb2k::splitTask([state, name, cancel] {
+		fb2k::splitTask([state, name, cancel, account] {
 			std::string error;
 			std::string created = name;
 			try {
 				ensure_bridge_started(fb2k::mainAborter());
+				require_account(account);
 				bridge_client client;
 				const playlist_create_result result = client.playlist_create(name, cancel);
 				if (!result.playlist.name.empty()) created = result.playlist.name;
@@ -1241,19 +1356,21 @@ private:
 		});
 	}
 
-	void rename_playlist(const std::string& uri, const std::string& current) {
+	void rename_playlist(const std::string& uri, const std::string& current, unsigned account) {
 		playlist_name_dialog dialog;
 		if (dialog.run(m_wnd, L"Rename playlist", current) != IDOK) return;
 		const std::string name = trim(dialog.text);
-		if (name.empty() || name == current) return;
+		// Checked again: the account may have changed while the dialog was open.
+		if (name.empty() || name == current || !node_is_current(account)) return;
 		set_status("Renaming the playlist\xE2\x80\xA6");
 
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state);
-		fb2k::splitTask([state, uri, name, cancel] {
+		fb2k::splitTask([state, uri, name, cancel, account] {
 			std::string error;
 			try {
 				ensure_bridge_started(fb2k::mainAborter());
+				require_account(account);
 				bridge_client client;
 				client.playlist_rename(uri, name, cancel);
 			} catch (const cancelled&) {
@@ -1274,7 +1391,7 @@ private:
 		});
 	}
 
-	void delete_playlist(const std::string& uri, const std::string& name) {
+	void delete_playlist(const std::string& uri, const std::string& name, unsigned account) {
 		const std::string message = "Remove \"" + name + "\" from your Spotify library?\n\n"
 			"The playlist itself stays on Spotify; this only removes it from your library and "
 			"from this panel.";
@@ -1286,14 +1403,17 @@ private:
 		query.icon = popup_message_v3::iconQuestion;
 		query.wndParent = m_wnd;
 		if (popup_message_v3::get()->show_query_modal(query) != popup_message_v3::buttonYes) return;
+		// Checked again: the account may have changed while the question was open.
+		if (!node_is_current(account)) return;
 
 		set_status("Removing the playlist\xE2\x80\xA6");
 		const std::shared_ptr<async_state> state = m_state;
 		const cancel_token cancel = panel_token(state);
-		fb2k::splitTask([state, uri, cancel] {
+		fb2k::splitTask([state, uri, cancel, account] {
 			std::string error;
 			try {
 				ensure_bridge_started(fb2k::mainAborter());
+				require_account(account);
 				bridge_client client;
 				client.playlist_delete(uri, cancel);
 			} catch (const cancelled&) {
@@ -1302,12 +1422,20 @@ private:
 				error = user_error_message(failure);
 			}
 
-			fb2k::inMainThread([state, error] {
-				if (!state->alive.load() || state->owner == nullptr) return;
+			fb2k::inMainThread([state, error, uri, account] {
+				if (!state->alive.load() || state->owner == nullptr) {
+					// Closed meanwhile: the other Spotify panels still learn of it.
+					if (error.empty() && account == liked_cache_account()) record_follow_change(uri);
+					return;
+				}
 				if (!error.empty()) {
 					state->owner->report_error(error);
 					return;
 				}
+				// Deleting your own playlist is unfollowing it: the same entry
+				// in Search or Recently played now offers Follow.
+				state->owner->sync_follow_account();
+				if (account == liked_cache_account()) state->owner->note_follow_change(uri, false);
 				state->owner->request_library();
 				state->owner->set_status("Removed the playlist from your Spotify library.");
 			});
@@ -1381,6 +1509,7 @@ private:
 	void on_artist_loaded(uint32_t id, const artist_result& result, const std::string& error) {
 		tree_node* node = find_node(id);
 		if (node == nullptr) return; // the tree was rebuilt meanwhile
+		m_node_account = node->account; // its albums belong to the same tree
 
 		forget_children(node->item);
 		node->loading = false;
@@ -1520,7 +1649,7 @@ private:
 			m_ignore_click_until = GetTickCount64() + GetDoubleClickTime();
 			TreeView_SelectItem(m_tree, node->item);
 			open_item(node, true, false);
-			return 0;
+			return 1; // handled: no default expand toggle
 		}
 		m_pending_click = node->id;
 		SetTimer(m_wnd, kTimerSingleClick, GetDoubleClickTime(), nullptr);
@@ -1644,6 +1773,7 @@ private:
 		const std::string uri = node->uri;
 		const std::string name = node->name;
 		const std::string kind = node->item_kind;
+		const unsigned account = node->account;
 		const bool editablePlaylist = kind == "playlist" && node->editable;
 		// On Spotify, deleting your own playlist is unfollowing it, so an
 		// editable playlist offers Delete... instead of Unfollow.
@@ -1651,8 +1781,14 @@ private:
 			(kind == "artist" || kind == "album" || kind == "playlist");
 		bool followed = node->likely_followed;
 		if (followable) {
+			sync_follow_account();
 			const auto cached = m_follow_cache.find(uri);
-			if (cached != m_follow_cache.end() &&
+			// Not one read before a follow or unfollow of this item in
+			// another Spotify panel.
+			const auto changed = m_follow_changed_at.find(uri);
+			const bool outdated = cached != m_follow_cache.end() && changed != m_follow_changed_at.end() &&
+				changed->second > cached->second.seq;
+			if (cached != m_follow_cache.end() && !outdated &&
 				GetTickCount64() - cached->second.at < kFollowTtlMs) {
 				followed = cached->second.following;
 			} else {
@@ -1694,17 +1830,19 @@ private:
 		const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x,
 			point.y, 0, m_wnd, nullptr);
 		DestroyMenu(menu);
+		if (command == 0) return;
+		if (command != kMenuCopy && !node_is_current(account)) return;
 
 		switch (command) {
 		case kMenuOpen: open_target(uri, name, false, false); break;
 		case kMenuPlay: open_target(uri, name, true, false); break;
 		case kMenuAddToPlaylist: add_target_to_active(uri, name); break;
-		case kMenuQueue: queue_target(uri, name); break;
+		case kMenuQueue: queue_target(uri, name, account); break;
 		case kMenuSync: open_target(uri, name, false, true); break;
-		case kMenuFollow: set_follow_target(uri, name, kind, !followed); break;
-		case kMenuRename: rename_playlist(uri, name); break;
-		case kMenuDelete: delete_playlist(uri, name); break;
-		case kMenuNewPlaylist: new_playlist(); break;
+		case kMenuFollow: set_follow_target(uri, name, kind, !followed, account); break;
+		case kMenuRename: rename_playlist(uri, name, account); break;
+		case kMenuDelete: delete_playlist(uri, name, account); break;
+		case kMenuNewPlaylist: new_playlist(account); break;
 		case kMenuCopy: copy_to_clipboard(web_link(uri)); break;
 		default: break;
 		}
@@ -1757,10 +1895,59 @@ private:
 	struct follow_state {
 		bool following = false;
 		ULONGLONG at = 0;
+		uint64_t seq = 0; // m_follow_changes when it was read or set
 	};
 	static constexpr ULONGLONG kFollowTtlMs = 5ULL * 60 * 1000;
 	std::map<std::string, follow_state> m_follow_cache;
+	// The account epochs (liked_cache_account) m_follow_cache and m_library
+	// belong to: after a logout or login they are another account's.
+	unsigned m_follow_account = 0;
+	unsigned m_library_account = 0;
+	// The account the library read in flight is for, the one the search
+	// results shown were read under, and the one add_node gives new nodes.
+	unsigned m_library_request_account = 0;
+	unsigned m_search_account = 0;
+	unsigned m_search_request_account = 0;
+	bool m_search_running = false;
+	std::string m_search_query; // the last search submitted
+	unsigned m_node_account = 0;
+
+	void sync_follow_account() {
+		const unsigned account = liked_cache_account();
+		if (account == m_follow_account) return;
+		m_follow_account = account;
+		m_follow_cache.clear();
+		if (m_follow_changes_account != account) {
+			m_follow_changes_account = account;
+			m_follow_changed_at.clear();
+		}
+	}
+	// A follow, unfollow or delete of `uri` done (main thread, current
+	// account): it outdates lookups and cached states read before it, in
+	// every Spotify panel.
+	void note_follow_change(const std::string& uri, bool following) {
+		const uint64_t change = record_follow_change(uri);
+		m_follow_cache[uri] = follow_state{ following, GetTickCount64(), change };
+	}
+	// The shared part (no panel needed): the change number of `uri` for the
+	// current account.
+	static uint64_t record_follow_change(const std::string& uri) {
+		const unsigned account = liked_cache_account();
+		if (m_follow_changes_account != account) {
+			m_follow_changes_account = account;
+			m_follow_changed_at.clear();
+		}
+		const uint64_t change = ++m_follow_changes;
+		m_follow_changed_at[uri] = change;
+		return change;
+	}
 	std::set<std::string> m_follow_inflight;
+	// Follows and unfollows so far, and the last one of each item (for
+	// lookups that started before it), of every Spotify panel: one panel's
+	// follow outdates another's lookup too. Main thread.
+	static inline uint64_t m_follow_changes = 0;
+	static inline std::map<std::string, uint64_t> m_follow_changed_at;
+	static inline unsigned m_follow_changes_account = 0;
 
 	std::vector<library_section> m_library;
 	bool m_library_loading = false;

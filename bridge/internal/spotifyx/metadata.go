@@ -296,7 +296,7 @@ func (m *Manager) resolveURIs(ctx context.Context, env *Env, ref spotifyuri.Ref)
 		if err != nil {
 			return nil, nil, err
 		}
-		username := env.Session.Username()
+		username := env.Username
 		return uris, &ContextInfo{
 			URI:        "spotify:user:" + username + ":collection",
 			Name:       "Liked Songs",
@@ -438,7 +438,7 @@ type collectionEntry struct {
 // fetchCollection pages through one collection set. The set "collection" holds
 // both Liked Songs and saved albums; "artist" holds the followed artists.
 func fetchCollection(ctx context.Context, env *Env, set string) ([]collectionEntry, error) {
-	username := env.Session.Username()
+	username := env.Username
 	var entries []collectionEntry
 	token := ""
 	for page := 0; ; page++ {
@@ -481,15 +481,12 @@ func collectionURIs(entries []collectionEntry, prefix string) []string {
 	return uris
 }
 
-// likedURIs pages through the account's Liked Songs, newest first.
+// likedURIs pages through the account's Liked Songs, newest first. An empty
+// collection is a valid result (a synced Liked Songs playlist then empties).
 func likedURIs(ctx context.Context, env *Env) ([]string, error) {
 	entries, err := fetchCollection(ctx, env, spclient.CollectionSetLikedSongs)
 	if err != nil {
 		return nil, err
 	}
-	uris := collectionURIs(entries, "spotify:track:")
-	if len(uris) == 0 {
-		return nil, errors.New("Liked Songs is empty")
-	}
-	return uris, nil
+	return collectionURIs(entries, "spotify:track:"), nil
 }

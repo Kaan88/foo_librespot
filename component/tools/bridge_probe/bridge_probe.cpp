@@ -320,8 +320,13 @@ int run_play(flp::bridge_client& client, const std::string& uri, int startMs, lo
 
 int run_config(flp::bridge_client& client, int cacheMb, bool clear) {
 	const flp::config_result result = client.config(cacheMb, clear, never_cancel());
-	std::printf("config cache_mb=%d cache_dir=%s cache_bytes=%lld\n", result.cache_mb,
-		result.cache_dir.c_str(), result.cache_bytes);
+	if (result.has_cache_bytes) {
+		std::printf("config cache_mb=%d cache_dir=%s cache_bytes=%lld\n", result.cache_mb,
+			result.cache_dir.c_str(), result.cache_bytes);
+	} else {
+		std::printf("config cache_mb=%d cache_dir=%s cache_bytes=unmeasured\n", result.cache_mb,
+			result.cache_dir.c_str());
+	}
 	return 0;
 }
 

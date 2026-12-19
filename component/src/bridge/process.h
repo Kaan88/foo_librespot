@@ -53,6 +53,11 @@ public:
 	// session creation.
 	bool pipe_reachable(unsigned timeout_ms = 0);
 
+	// True unless our pipe certainly does not exist (no bridge is serving
+	// it). A pipe that exists but has no free instance right now (a busy
+	// bridge) counts as existing.
+	bool pipe_exists();
+
 	// Status probe that never starts the bridge. Returns false when the pipe
 	// cannot be reached; `error` then carries a human-readable reason.
 	bool probe(bridge_status& out, std::string& error, unsigned timeout_ms = 800);
@@ -123,5 +128,8 @@ bool process_running(unsigned long pid);
 // every 200 ms; timeout_ms 0 = no limit).
 bool wait_process_exit(std::intptr_t process, const cancel_token& ct, unsigned timeout_ms = 0);
 void close_process_handle(std::intptr_t process);
+// The exit code of a process that has exited (from launch_login); false if
+// it has not exited or cannot be read.
+bool process_exit_code(std::intptr_t process, unsigned long& code);
 
 } // namespace flp

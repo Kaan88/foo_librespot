@@ -1,6 +1,7 @@
 package spotifyx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -138,6 +139,23 @@ func Classify(err error, country, product string) *CodedError {
 	}
 
 	return nil
+}
+
+// TimeoutMessage returns the message for a request that ran out of time, and
+// whether err is one. The component shows it after "Spotify: ".
+func TimeoutMessage(err error) (string, bool) {
+	var open *OpenTimeoutError
+	switch {
+	case errors.As(err, new(*PartialWriteError)):
+		return "", false // its own message says what was applied
+	case errors.As(err, &open):
+		return fmt.Sprintf("no answer within %d s; check the connection", int(open.Limit.Seconds())), true
+	case isKeyTimeout(err):
+		return "the track's decryption key did not arrive in time; try again", true
+	case errors.Is(err, context.DeadlineExceeded):
+		return "no answer in time; check the connection", true
+	}
+	return "", false
 }
 
 func rateLimitedMessage(retryAfter int) string {

@@ -9,12 +9,19 @@ namespace {
 [[noreturn]] void raise_error(const json::value& reply) {
 	const std::string message = reply.get_string("error", "unknown librespot bridge error");
 	const std::string code = reply.get_string("code");
-	throw bridge_error(message, code, static_cast<int>(reply.get_int64("retry_after", 0)));
+	throw bridge_error(message, code, static_cast<int>(reply.get_int64("retry_after", 0)), true);
 }
 
 void require_ok(const json::value& reply) {
-	if (!reply.is_object()) throw bridge_error("malformed reply from the librespot bridge", "internal");
-	if (!reply.get_bool("ok", false)) raise_error(reply);
+	const json::value* ok = reply.is_object() ? reply.find("ok") : nullptr;
+	if (ok != nullptr && ok->is_bool() && ok->boolean) return;
+	// An error reply is "ok":false with the error's text; anything else says
+	// nothing about what the bridge did.
+	const json::value* error = reply.is_object() ? reply.find("error") : nullptr;
+	if (ok == nullptr || !ok->is_bool() || error == nullptr || !error->is_string()) {
+		throw bridge_error("malformed reply from the librespot bridge", "internal");
+	}
+	raise_error(reply);
 }
 
 track_info parse_track(const json::value& t) {
@@ -367,6 +374,18 @@ std::string bridge_client::playlist_remove(const std::string& playlist,
 	return reply.get_string("revision");
 }
 
+std::string bridge_client::playlist_remove_checked(const std::string& playlist,
+	const std::vector<playlist_item_ref>& items, const std::string& tracks_md5,
+	const std::string& revision, const cancel_token& ct,
+	unsigned connect_timeout_ms, unsigned reply_timeout_ms) {
+	std::string payload = "{\"op\":\"playlist_remove_checked\",\"playlist\":" + json::quote(playlist) +
+		",\"items\":" + playlist_items_json(items) + ",\"tracks_md5\":" + json::quote(tracks_md5);
+	if (!revision.empty()) payload += ",\"revision\":" + json::quote(revision);
+	payload += "}";
+	const json::value reply = request(payload, ct, connect_timeout_ms, reply_timeout_ms);
+	return reply.get_string("revision");
+}
+
 resolve_result bridge_client::radio(const std::string& uri, const cancel_token& ct,
 	unsigned connect_timeout_ms, unsigned reply_timeout_ms) {
 	const json::value reply = request("{\"op\":\"radio\",\"uri\":" + json::quote(uri) + "}", ct,
@@ -391,6 +410,7 @@ config_result bridge_client::config(int cache_mb, bool clear_cache, const cancel
 	config_result out;
 	out.cache_mb = static_cast<int>(reply.get_int64("cache_mb", 0));
 	out.cache_dir = reply.get_string("cache_dir");
+	out.has_cache_bytes = reply.has("cache_bytes");
 	out.cache_bytes = reply.get_int64("cache_bytes", 0);
 	return out;
 }

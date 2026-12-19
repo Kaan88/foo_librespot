@@ -35,29 +35,53 @@ if (-not $SkipBuild) {
     & (Join-Path $PSScriptRoot "build.ps1") -Configuration $Configuration -Platform x64
 }
 
+$versionHeader = Get-Content -LiteralPath (Join-Path $componentDir "src\version.h") -Raw
+if ($versionHeader -notmatch '#define FLP_VERSION "([^"]+)"') { throw "FLP_VERSION not found in src\version.h" }
+$componentVersion = $Matches[1]
+$expected = [version]$componentVersion
+$expected = [version]::new($expected.Major, $expected.Minor, [Math]::Max($expected.Build, 0), [Math]::Max($expected.Revision, 0))
+
 foreach ($dll in @($win32Dll, $x64Dll)) {
-    if (-not (Test-Path $dll)) { throw "component DLL not found: $dll (run build.ps1 first)" }
+    if (-not (Test-Path -LiteralPath $dll)) { throw "component DLL not found: $dll (run build.ps1 first)" }
+    # A DLL from an older build (-SkipBuild) would be packaged as this version.
+    $info = (Get-Item -LiteralPath $dll).VersionInfo
+    $dllVersion = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+    if ($dllVersion -ne $expected) {
+        throw "$dll is version $dllVersion, expected $componentVersion; rebuild it with build.ps1"
+    }
 }
 
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 $x64Stage = Join-Path $stage "x64"
-New-Item -ItemType Directory -Force $x64Stage | Out-Null
+$null = [IO.Directory]::CreateDirectory($x64Stage)
 
-Copy-Item $win32Dll (Join-Path $stage "foo_librespot.dll")
-Copy-Item $x64Dll (Join-Path $x64Stage "foo_librespot.dll")
+Copy-Item -LiteralPath $win32Dll -Destination (Join-Path $stage "foo_librespot.dll")
+Copy-Item -LiteralPath $x64Dll -Destination (Join-Path $x64Stage "foo_librespot.dll")
 
 $resolvedBridge = $null
-if ($BridgeExe -and (Test-Path $BridgeExe)) {
-    $resolvedBridge = (Resolve-Path $BridgeExe).Path
-    Copy-Item $resolvedBridge (Join-Path $stage "librespot-bridge.exe")
-    Copy-Item $resolvedBridge (Join-Path $x64Stage "librespot-bridge.exe")
+if ($BridgeExe -and (Test-Path -LiteralPath $BridgeExe)) {
+    $resolvedBridge = (Get-Item -LiteralPath $BridgeExe).FullName
+    # A bridge left over from another build would be packaged silently, and
+    # the component then refuses it at runtime (version mismatch).
+    # Windows PowerShell 5.1 turns stderr output into a terminating error
+    # under "Stop"; the message below says more.
+    try {
+        $bridgeVersion = (& $resolvedBridge --version 2>&1 | Out-String).Trim()
+    } catch {
+        $bridgeVersion = "$_".Trim()
+    }
+    if ($bridgeVersion -ne "librespot-bridge $componentVersion") {
+        throw "$resolvedBridge reports '$bridgeVersion', expected 'librespot-bridge $componentVersion'; rebuild it with bridge\build.ps1"
+    }
+    Copy-Item -LiteralPath $resolvedBridge -Destination (Join-Path $stage "librespot-bridge.exe")
+    Copy-Item -LiteralPath $resolvedBridge -Destination (Join-Path $x64Stage "librespot-bridge.exe")
 } else {
     Write-Warning "librespot-bridge.exe not found at '$BridgeExe'; packaging the DLLs only."
     Write-Warning "Pass -BridgeExe <path> to include the helper."
 }
 
-New-Item -ItemType Directory -Force $distDir | Out-Null
-if (Test-Path $zip) { Remove-Item -Force $zip }
+$null = [IO.Directory]::CreateDirectory($distDir)
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -65,10 +89,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # in Windows PowerShell 5 (.NET Framework) writes "x64\file", which foobar2000
 # does not recognise as its x64 folder: it then keeps the 32-bit DLL in the
 # root and 64-bit foobar2000 fails with "Not a valid Win32 application".
-$stageRoot = (Resolve-Path $stage).Path.TrimEnd('\') + '\'
+# FullName on both sides: Resolve-Path would prefix a UNC path with
+# "Microsoft.PowerShell.Core\FileSystem::".
+$stageRoot = (Get-Item -LiteralPath $stage).FullName.TrimEnd('\') + '\'
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+    Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
         $name = $_.FullName.Substring($stageRoot.Length).Replace('\', '/')
         [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive, $_.FullName, $name, [System.IO.Compression.CompressionLevel]::Optimal)

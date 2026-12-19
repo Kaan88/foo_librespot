@@ -137,6 +137,16 @@ void close_process_handle(std::intptr_t process) {
 	if (process != 0) CloseHandle(reinterpret_cast<HANDLE>(process));
 }
 
+bool process_exit_code(std::intptr_t process, unsigned long& code) {
+	DWORD value = 0;
+	if (process == 0 || !GetExitCodeProcess(reinterpret_cast<HANDLE>(process), &value) ||
+		value == STILL_ACTIVE) {
+		return false;
+	}
+	code = value;
+	return true;
+}
+
 void bridge_process::set_exe_path(std::wstring exe_path) {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_exe = std::move(exe_path);
@@ -188,6 +198,16 @@ bool bridge_process::pipe_reachable_locked(unsigned timeout_ms) {
 bool bridge_process::pipe_reachable(unsigned timeout_ms) {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	return pipe_reachable_locked(timeout_ms);
+}
+
+bool bridge_process::pipe_exists() {
+	std::wstring path;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		path = L"\\\\.\\pipe\\" + m_pipe_name;
+	}
+	if (WaitNamedPipeW(path.c_str(), 1)) return true;
+	return GetLastError() != ERROR_FILE_NOT_FOUND;
 }
 
 bool bridge_process::spawn_locked(std::string& error, bool new_console,

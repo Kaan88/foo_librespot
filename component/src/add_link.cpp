@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include "component_helpers.h"
+#include "liked_cache.h"
 #include "resource.h"
 #include "spotify_playlists.h"
 
@@ -103,6 +104,49 @@ std::string trim(const std::string& value) {
 	return out;
 }
 
+// Length of the UTF-8 character at `pos` if it is one Go's unicode.IsSpace
+// accepts (what the bridge's strings.TrimSpace removes), else 0.
+size_t space_length_at(const std::string& s, size_t pos) {
+	const unsigned char c = static_cast<unsigned char>(s[pos]);
+	if (c == ' ' || (c >= '\t' && c <= '\r')) return 1;
+	const auto at = [&](size_t i) { return pos + i < s.size() ? static_cast<unsigned char>(s[pos + i]) : 0u; };
+	if (c == 0xC2 && (at(1) == 0x85 || at(1) == 0xA0)) return 2; // U+0085, U+00A0
+	if (c == 0xE1 && at(1) == 0x9A && at(2) == 0x80) return 3;    // U+1680
+	if (c == 0xE2 && at(1) == 0x80 &&
+		((at(2) >= 0x80 && at(2) <= 0x8A) || at(2) == 0xA8 || at(2) == 0xA9 || at(2) == 0xAF)) return 3; // U+2000-200A, 2028, 2029, 202F
+	if (c == 0xE2 && at(1) == 0x81 && at(2) == 0x9F) return 3;    // U+205F
+	if (c == 0xE3 && at(1) == 0x80 && at(2) == 0x80) return 3;    // U+3000
+	return 0;
+}
+
+// The link as the bridge reads it (strings.TrimSpace): the Liked Songs owner
+// check must look at the same text.
+std::string trim_like_bridge(const std::string& value) {
+	size_t begin = 0;
+	for (size_t n; begin < value.size() && (n = space_length_at(value, begin)) != 0;) begin += n;
+	size_t end = value.size();
+	while (end > begin) {
+		size_t n = 0;
+		for (size_t len = 1; len <= 3 && len <= end - begin; ++len) {
+			if (space_length_at(value, end - len) == len) {
+				n = len;
+				break;
+			}
+		}
+		if (n == 0) break;
+		end -= n;
+	}
+	return value.substr(begin, end - begin);
+}
+
+// The popup lists one line per link, so the "Spotify: " label the helpers
+// add would repeat on every line.
+std::string without_label(std::string message) {
+	const std::string label = "Spotify: ";
+	if (message.compare(0, label.size(), label) == 0) message.erase(0, label.size());
+	return message;
+}
+
 std::vector<std::string> split_lines(const std::string& text) {
 	std::vector<std::string> lines;
 	std::string current;
@@ -156,7 +200,10 @@ bool insert_into_active_playlist(const std::vector<flp::track_info>& tracks) {
 // (Abort stops the bridge request), then inserts on the main thread.
 class resolve_links_process : public threaded_process_callback {
 public:
-	explicit resolve_links_process(std::vector<std::string> inputs) : m_inputs(std::move(inputs)) {}
+	// Main thread: the account the links are read for (see
+	// liked_cache_account).
+	explicit resolve_links_process(std::vector<std::string> inputs)
+		: m_inputs(std::move(inputs)), m_account(flp::liked_cache_account()) {}
 
 	void run(threaded_process_status& status, abort_callback& abort) override {
 		flp::cancel_token cancel;
@@ -171,13 +218,8 @@ public:
 			return;
 		}
 
-		// The popup lists one line per link, so the "Spotify: " label the
-		// helpers add would repeat on every line.
 		const auto describe = [](const std::exception& error) {
-			std::string message = flp::user_error_message(error);
-			const std::string label = "Spotify: ";
-			if (message.compare(0, label.size(), label) == 0) message.erase(0, label.size());
-			return message;
+			return without_label(flp::user_error_message(error));
 		};
 
 		for (size_t i = 0; i < m_inputs.size(); ++i) {
@@ -187,8 +229,26 @@ public:
 			status.set_progress(i, m_inputs.size());
 			try {
 				flp::bridge_client client;
-				const std::vector<flp::track_info> tracks = client.resolve(input, cancel);
-				m_resolved.insert(m_resolved.end(), tracks.begin(), tracks.end());
+				const flp::resolve_result resolved = client.resolve_context(input, cancel);
+				// A spotify:user:<name>:collection link: the bridge reads the
+				// logged-in account's Liked Songs, whoever <name> is. Liked
+				// Songs are taken only for a link that is this account's
+				// collection URI, as the bridge read it.
+				const std::string target = trim_like_bridge(input);
+				std::string owner = flp::liked_songs_owner_error(target, resolved.context);
+				// (A Liked Songs link without a context in the reply is
+				// refused by the owner check itself.)
+				const bool liked = resolved.has_context && flp::is_liked_songs_uri(resolved.context.uri);
+				if (owner.empty() && liked && !flp::is_liked_songs_uri(target)) {
+					owner = "could not check whose Liked Songs this link names";
+				}
+				if (!owner.empty()) {
+					m_failures += input + ": " + without_label(owner) + "\n";
+					console::print("foo_librespot: not added: ", input.c_str(), ": ", owner.c_str());
+					continue;
+				}
+				if (liked) m_hasLiked = true;
+				m_resolved.insert(m_resolved.end(), resolved.tracks.begin(), resolved.tracks.end());
 			} catch (const flp::cancelled&) {
 				throw exception_aborted();
 			} catch (const flp::bridge_error& error) {
@@ -208,6 +268,10 @@ public:
 
 	void on_done(ctx_t, bool aborted) override {
 		if (aborted || flp::app_is_quitting()) return;
+		// Liked Songs read for an account logged out meanwhile.
+		if (m_fatal.empty() && m_hasLiked && m_account != flp::liked_cache_account()) {
+			m_fatal = "The Spotify account changed meanwhile; nothing was added.";
+		}
 		if (!m_fatal.empty()) {
 			popup_message::g_show(m_fatal.c_str(), "foo_librespot", popup_message::icon_error);
 			return;
@@ -243,6 +307,8 @@ public:
 
 private:
 	std::vector<std::string> m_inputs;
+	const unsigned m_account;
+	bool m_hasLiked = false; // some link was Liked Songs
 	std::vector<flp::track_info> m_resolved;
 	std::string m_failures;
 	std::string m_fatal; // shown instead of anything else (not logged in, no bridge)

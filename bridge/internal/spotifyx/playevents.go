@@ -204,12 +204,15 @@ func (m *Manager) ReportPlay(ctx context.Context, r PlayReport, dryRun bool) (*P
 	}
 	var preview *PlaylistRequest
 	err := m.Do(ctx, func(env *Env) error {
-		deviceID := ""
-		m.mu.Lock()
-		if m.creds != nil {
-			deviceID = m.creds.DeviceID
+		// The session's own login, not whatever login is current now.
+		deviceID := env.DeviceID
+		if deviceID == "" {
+			m.mu.Lock()
+			if m.creds != nil && m.loginGen == env.gen {
+				deviceID = m.creds.DeviceID
+			}
+			m.mu.Unlock()
 		}
-		m.mu.Unlock()
 
 		seqID, seqNo, sessionID := playSequence.take()
 		msg, err := buildPlayEvent(r, deviceID, seqID, seqNo, sessionID, randomBytes(16), time.Now())

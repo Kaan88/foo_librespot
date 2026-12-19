@@ -89,7 +89,7 @@ func parseSearchViewPlaylists(body []byte, limit int) ([]Item, error) {
 // fatal for a search: it is logged and the playlist list stays empty.
 func (m *Manager) searchPlaylistItems(ctx context.Context, env *Env, query string, limit int) []Item {
 	resp, err := env.Session.Spclient().Request(ctx, "GET", searchViewPath+url.PathEscape(query),
-		searchViewParams(m.Country(), env.Session.Username(), limit), nil, nil)
+		searchViewParams(env.Country(), env.Username, limit), nil, nil)
 	if err != nil {
 		m.log.WithError(err).Warnf("playlist search failed")
 		return []Item{}

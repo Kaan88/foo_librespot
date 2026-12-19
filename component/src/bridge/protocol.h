@@ -49,6 +49,9 @@ struct config_result {
 	int cache_mb = 0;          // limit in MiB, 0 = off
 	std::string cache_dir;
 	long long cache_bytes = 0; // size of the cached audio on disk
+	// False when the bridge left cache_bytes out: it did not measure it (a
+	// debug-only request, or the walk did not finish in time; 0.4.3+).
+	bool has_cache_bytes = false;
 };
 
 struct track_info {
@@ -82,11 +85,16 @@ struct track_info {
 
 // Error reply from the bridge; `code` is one of the protocol's error codes.
 struct bridge_error : std::runtime_error {
-	bridge_error(const std::string& message, const std::string& error_code, int retry_seconds = 0)
-		: std::runtime_error(message), code(error_code), retry_after(retry_seconds) {}
+	bridge_error(const std::string& message, const std::string& error_code, int retry_seconds = 0,
+		bool bridge_reply = false)
+		: std::runtime_error(message), code(error_code), retry_after(retry_seconds),
+		  from_bridge(bridge_reply) {}
 	std::string code;
 	// v4, rate_limited only: advised wait in seconds (0 = unknown).
 	int retry_after = 0;
+	// True for an error reply the bridge sent; false for a reply that could
+	// not be read (malformed), which says nothing about what the bridge did.
+	bool from_bridge = false;
 };
 
 // The context a resolve reply describes (album, playlist, Liked Songs), v2.
@@ -233,6 +241,13 @@ public:
 		unsigned connect_timeout_ms = 5000, unsigned reply_timeout_ms = 30000);
 	std::string playlist_remove(const std::string& playlist,
 		const std::vector<playlist_item_ref>& items, const cancel_token& ct,
+		unsigned connect_timeout_ms = 5000, unsigned reply_timeout_ms = 30000);
+	// 0.4.3: the indices are positions in the client's copy, whose MD5 is
+	// `tracks_md5`, synced at `revision` (empty: not known; see PROTOCOL.md);
+	// a bridge whose playlist differs refuses.
+	std::string playlist_remove_checked(const std::string& playlist,
+		const std::vector<playlist_item_ref>& items, const std::string& tracks_md5,
+		const std::string& revision, const cancel_token& ct,
 		unsigned connect_timeout_ms = 5000, unsigned reply_timeout_ms = 30000);
 
 	// v3: radio based on a track, artist, album or playlist (resolve-shaped reply).

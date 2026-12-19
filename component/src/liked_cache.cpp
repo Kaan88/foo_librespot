@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <shared_mutex>
+#include <stdexcept>
 #include <thread>
 #include <unordered_set>
 
@@ -31,6 +32,10 @@ std::shared_mutex g_mutex;
 std::unordered_set<std::string> g_liked;
 std::atomic<long long> g_next_refresh_ms{0}; // when the set should be read (again)
 std::atomic<bool> g_loading{false};
+// A refresh asked for while a read ran (it may be another account's, read
+// before a login): one more read follows it.
+std::atomic<bool> g_refresh_pending{false};
+std::atomic<unsigned> g_account{0};          // bumped by clear (logout, login)
 std::atomic<unsigned> g_generation{0};       // bumped by note/clear, so a slow read
 											 // does not overwrite newer facts
 
@@ -47,8 +52,11 @@ void dispatch_changed(std::vector<std::string> uris) {
 	});
 }
 
+void maybe_refresh();
+
 void load() {
 	const unsigned generation = g_generation.load();
+	const unsigned account = g_account.load();
 	std::vector<std::string> uris;
 	bool ok = false;
 	try {
@@ -67,10 +75,13 @@ void load() {
 
 	std::vector<std::string> changed;
 	bool applied = false;
-	if (ok && generation == g_generation.load()) {
+	std::unordered_set<std::string> fresh;
+	if (ok) fresh.insert(uris.begin(), uris.end());
+	// Checked under the lock that save/unsave and logout change things under:
+	// a read they overtook (another account's, after a logout) is dropped.
+	std::unique_lock<std::shared_mutex> lock(g_mutex);
+	if (ok && generation == g_generation.load() && account == g_account.load()) {
 		applied = true;
-		std::unordered_set<std::string> fresh(uris.begin(), uris.end());
-		std::unique_lock<std::shared_mutex> lock(g_mutex);
 		for (const std::string& uri : g_liked) {
 			if (fresh.count(uri) == 0) changed.push_back(uri);
 		}
@@ -80,9 +91,19 @@ void load() {
 		g_liked = std::move(fresh);
 	}
 	// A read that a save/unsave or logout overtook was thrown away: read again
-	// soon instead of leaving the set as it is for the full ten minutes.
+	// soon instead of leaving the set as it is for the full ten minutes. Set
+	// under the lock, so it follows the same order as a logout's.
 	g_next_refresh_ms = now_ms() + (applied ? kFreshMs : (ok ? kDiscardedMs : kRetryMs));
+	lock.unlock();
 	g_loading = false;
+	// After g_loading is cleared: a refresh asked for from here on starts its
+	// own read, one asked for before is seen here. Cleared only by a read
+	// that starts (maybe_refresh): one asked for while a newer read runs
+	// stays pending for that read's end.
+	if (g_refresh_pending.load()) {
+		g_next_refresh_ms = kSoonMs;
+		maybe_refresh();
+	}
 	dispatch_changed(std::move(changed));
 }
 
@@ -91,6 +112,7 @@ void load() {
 void maybe_refresh() {
 	if (now_ms() < g_next_refresh_ms.load() || app_is_quitting()) return;
 	if (g_loading.exchange(true)) return;
+	g_refresh_pending = false; // this read covers it
 	try {
 		std::thread(load).detach();
 	} catch (const std::exception&) {
@@ -131,10 +153,23 @@ const bool g_library_hook = (set_library_read_hook(&liked_cache_refresh_async), 
 
 } // namespace
 
-void liked_cache_note(const std::vector<std::string>& uris, bool saved) {
+unsigned liked_cache_account() {
+	return g_account.load();
+}
+
+void require_account(unsigned account) {
+	if (account != g_account.load()) {
+		throw std::runtime_error("the account changed meanwhile; nothing was changed");
+	}
+}
+
+void liked_cache_note(const std::vector<std::string>& uris, bool saved, unsigned account) {
 	std::vector<std::string> changed;
 	{
 		std::unique_lock<std::shared_mutex> lock(g_mutex);
+		// A save of an account that was logged out meanwhile (it finished on
+		// the old session) is not this account's.
+		if (account != g_account.load()) return;
 		++g_generation;
 		for (const std::string& uri : uris) {
 			if (!is_spotify_track_uri(uri)) continue;
@@ -152,6 +187,7 @@ void liked_cache_note(const std::vector<std::string>& uris, bool saved) {
 }
 
 void liked_cache_refresh_async() {
+	g_refresh_pending = true;
 	g_next_refresh_ms = kSoonMs;
 	maybe_refresh();
 }
@@ -160,11 +196,12 @@ void liked_cache_clear() {
 	std::vector<std::string> changed;
 	{
 		std::unique_lock<std::shared_mutex> lock(g_mutex);
+		++g_account;
 		++g_generation;
 		changed.assign(g_liked.begin(), g_liked.end());
 		g_liked.clear();
+		g_next_refresh_ms = now_ms() + kRetryMs;
 	}
-	g_next_refresh_ms = now_ms() + kRetryMs;
 	dispatch_changed(std::move(changed));
 }
 

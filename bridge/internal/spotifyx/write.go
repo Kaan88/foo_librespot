@@ -134,8 +134,14 @@ func trimBody(b []byte) string {
 }
 
 func readBody(resp *http.Response) []byte {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, _ := readBodyErr(resp)
 	return body
+}
+
+// readBodyErr is readBody for a reply whose content matters: a body cut off
+// is an error, not a shorter body.
+func readBodyErr(resp *http.Response) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
 func collectionHeader() http.Header {
@@ -150,7 +156,7 @@ func (m *Manager) Saved(ctx context.Context, rawURIs []string) ([]bool, error) {
 	}
 	var found []bool
 	err = m.Do(ctx, func(env *Env) error {
-		body, err := buildCollectionContains(env.Session.Username(), spclient.CollectionSetLikedSongs, uris)
+		body, err := buildCollectionContains(env.Username, spclient.CollectionSetLikedSongs, uris)
 		if err != nil {
 			return err
 		}
@@ -169,7 +175,11 @@ func (m *Manager) Saved(ctx context.Context, rawURIs []string) ([]bool, error) {
 		found, err = parseContains(data, len(uris))
 		return err
 	})
-	return found, err
+	if err != nil {
+		// fn may still be running (run gave up at the deadline).
+		return nil, err
+	}
+	return found, nil
 }
 
 // SetSaved adds the tracks to (save) or removes them from (!save) Liked Songs,
@@ -180,7 +190,7 @@ func (m *Manager) SetSaved(ctx context.Context, rawURIs []string, save bool) err
 		return err
 	}
 	err = m.Do(ctx, func(env *Env) error {
-		body, err := buildCollectionWrite(env.Session.Username(), spclient.CollectionSetLikedSongs, uris, !save, time.Now())
+		body, err := buildCollectionWrite(env.Username, spclient.CollectionSetLikedSongs, uris, !save, time.Now())
 		if err != nil {
 			return err
 		}
@@ -189,6 +199,14 @@ func (m *Manager) SetSaved(ctx context.Context, rawURIs []string, save bool) err
 			return err
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode == http.StatusOK {
+			// Applied, even if reading the reply fails now.
+			what := "the tracks were saved to Liked Songs"
+			if !save {
+				what = "the tracks were removed from Liked Songs"
+			}
+			m.noteApplied(ctx, what)
+		}
 		data := readBody(resp)
 		if resp.StatusCode != http.StatusOK {
 			if isClientStatus(resp.StatusCode) {
@@ -210,6 +228,7 @@ func (m *Manager) SetSaved(ctx context.Context, rawURIs []string, save bool) err
 func (m *Manager) invalidateLibrary() {
 	m.libMu.Lock()
 	defer m.libMu.Unlock()
+	m.libGen++
 	m.libSections = nil
 	m.libAt = time.Time{}
 }
@@ -291,7 +310,7 @@ func (m *Manager) PlaylistAdd(ctx context.Context, playlist string, rawURIs []st
 	var result *PlaylistChangeResult
 	err = m.Do(ctx, func(env *Env) error {
 		sp := env.Session.Spclient()
-		username := env.Session.Username()
+		username := env.Username
 
 		// One retry when the playlist moved between reading its revision and
 		// writing (409).
@@ -313,6 +332,10 @@ func (m *Manager) PlaylistAdd(ctx context.Context, playlist string, rawURIs []st
 			resp, err := sendOnce(ctx, sp, req, nil)
 			if err != nil {
 				return err
+			}
+			if resp.StatusCode == http.StatusOK {
+				// Applied, even if reading the reply fails now.
+				m.noteApplied(ctx, "the tracks were added to the playlist")
 			}
 			data := readBody(resp)
 			_ = resp.Body.Close()

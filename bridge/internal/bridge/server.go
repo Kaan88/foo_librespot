@@ -27,6 +27,12 @@ import (
 const (
 	// maxRequestBytes bounds one request line (info may carry 500 URIs).
 	maxRequestBytes = 4 << 20
+	// requestLineTimeout bounds reading the request line, and
+	// replyWriteTimeout writing a JSON reply, so a client that stops halfway
+	// cannot hold a handler. Streamed PCM has no write limit: a paused track
+	// stops reading on purpose.
+	requestLineTimeout = 10 * time.Second
+	replyWriteTimeout  = 10 * time.Second
 	// pcmChunkFloats is how many interleaved float32 samples are written per
 	// pipe write (~93 ms of stereo audio).
 	pcmChunkFloats = 16384
@@ -124,13 +130,60 @@ func (s *Server) Wait(timeout time.Duration) {
 	}
 }
 
+// opDeadlines bound each request a little under the component's wait for its
+// reply (component/src/bridge/protocol.h), so nothing keeps working, and
+// holding a session, for a reply nobody waits for. open bounds itself
+// (spotifyx.openTimeout): its context also carries the stream, which must not
+// be cut.
+var opDeadlines = map[string]time.Duration{
+	// 60 s in the component
+	"info": 55 * time.Second, "resolve": 55 * time.Second, "library": 55 * time.Second,
+	"search": 55 * time.Second, "artist": 55 * time.Second, "radio": 55 * time.Second,
+	"liked": 55 * time.Second,
+	// 30 s in the component
+	"saved": 25 * time.Second, "save": 25 * time.Second, "unsave": 25 * time.Second,
+	"playlist_add": 25 * time.Second, "following": 25 * time.Second,
+	"follow": 25 * time.Second, "unfollow": 25 * time.Second,
+	"playlist_create": 25 * time.Second, "playlist_rename": 25 * time.Second,
+	"playlist_delete": 25 * time.Second, "playlist_remove": 25 * time.Second,
+	"playlist_remove_checked": 25 * time.Second, "report_play": 25 * time.Second,
+	// 30 s in the component; cache work that is not done by then goes on in
+	// the background
+	"config": 25 * time.Second,
+}
+
 func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
+	// Every step of this request stays on one Spotify login.
+	ctx = spotifyx.WithRequestScope(ctx)
 
-	line, err := readLine(bufio.NewReaderSize(conn, 64<<10), maxRequestBytes)
+	// The client's process, for shutdown, is read before anything can close
+	// the connection: the pipe handle must not be read while it is closed.
+	var clientPID int
+	var clientPIDOK bool
+	if s.parentPID != 0 && s.shutdown != nil {
+		clientPID, clientPIDOK = s.clientPID(conn)
+	}
+
+	// Shutting down closes the connection, which ends reads and writes that
+	// would otherwise wait for the client.
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		select {
+		case <-s.ctx.Done():
+			conn.Close()
+		case <-finished:
+		}
+	}()
+
+	br := bufio.NewReaderSize(conn, 64<<10)
+	_ = conn.SetReadDeadline(time.Now().Add(requestLineTimeout))
+	line, err := readLine(br, maxRequestBytes)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		s.writeError(conn, badRequest("malformed request: "+err.Error()))
 		return
@@ -144,6 +197,24 @@ func (s *Server) handle(conn net.Conn) {
 	if req.Op == "" {
 		s.writeError(conn, badRequest("missing op"))
 		return
+	}
+
+	// A client sends nothing after its request line, so a read that ends
+	// means it closed the connection (it gave up, or seeked): the work for it
+	// stops.
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, err := br.Read(buf); err != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+	if d, ok := opDeadlines[req.Op]; ok {
+		var cancelOp context.CancelFunc
+		ctx, cancelOp = context.WithTimeout(ctx, d)
+		defer cancelOp()
 	}
 
 	start := time.Now()
@@ -184,13 +255,15 @@ func (s *Server) handle(conn net.Conn) {
 	case "playlist_delete":
 		s.playlistDelete(ctx, conn, &req)
 	case "playlist_remove":
-		s.playlistRemove(ctx, conn, &req)
+		s.playlistRemove(ctx, conn, &req, false)
+	case "playlist_remove_checked":
+		s.playlistRemove(ctx, conn, &req, true)
 	case "radio":
 		s.radio(ctx, conn, &req)
 	case "config":
-		s.config(conn, &req)
+		s.config(ctx, conn, &req)
 	case "shutdown":
-		s.shutdownOp(conn)
+		s.shutdownOp(conn, clientPID, clientPIDOK)
 	case "logout":
 		s.logout(conn)
 	case "liked":
@@ -203,9 +276,9 @@ func (s *Server) handle(conn net.Conn) {
 }
 
 func (s *Server) status(ctx context.Context, conn net.Conn) {
-	// Status answers from the manager's snapshot: it must return immediately,
-	// even while the session is still being created (and even if that creation
-	// is stuck on a slow network).
+	// Status answers from the manager's snapshot, without waiting for the
+	// session being created (which may be stuck on a slow network); it waits
+	// at most 1 s for a credentials file read in flight.
 	st := s.mgr.Status()
 	s.writeJSON(conn, statusResponse{
 		OK:        true,
@@ -228,13 +301,12 @@ func (s *Server) status(ctx context.Context, conn net.Conn) {
 // several foobar2000 instances on one pipe, an instance that did not start the
 // bridge must not stop it under the one that did. The caller is identified by
 // the pipe itself (GetNamedPipeClientProcessId), not by anything it claims.
-func (s *Server) shutdownOp(conn net.Conn) {
+func (s *Server) shutdownOp(conn net.Conn, pid int, ok bool) {
 	if s.shutdown == nil {
 		s.writeError(conn, &apiError{code: CodeUnsupported, msg: "this bridge cannot be shut down remotely"})
 		return
 	}
 	if s.parentPID != 0 {
-		pid, ok := s.clientPID(conn)
 		if !ok || pid != s.parentPID {
 			s.log.Infof("shutdown refused for process %d (the bridge belongs to %d)", pid, s.parentPID)
 			s.writeError(conn, badRequest(fmt.Sprintf(
@@ -302,23 +374,15 @@ func pipeClientPID(conn net.Conn) (int, bool) {
 
 // config applies settings that can change while the bridge runs and reports
 // the cache state. With no fields it only reports.
-func (s *Server) config(conn net.Conn, req *request) {
+func (s *Server) config(ctx context.Context, conn net.Conn, req *request) {
 	if req.CacheMB != nil {
 		if *req.CacheMB < 0 || *req.CacheMB > 1<<20 {
 			s.writeError(conn, badRequest("cache_mb must be between 0 and 1048576"))
 			return
 		}
-		if err := s.mgr.ConfigureCache(*req.CacheMB); err != nil {
-			s.writeError(conn, err)
-			return
-		}
 	}
-	if req.ClearCache {
-		if err := s.mgr.ClearCache(); err != nil {
-			s.writeError(conn, err)
-			return
-		}
-	}
+	// Debug first: it is applied even when the cache change fails or runs
+	// out of time.
 	if req.Debug != nil && *req.Debug != s.log.DebugEnabled() {
 		s.log.SetDebug(*req.Debug)
 		if *req.Debug {
@@ -327,9 +391,24 @@ func (s *Server) config(conn net.Conn, req *request) {
 			s.log.Infof("debug logging off")
 		}
 	}
-	info := s.mgr.CacheSettings()
-	s.writeJSON(conn, configResponse{OK: true, CacheMB: info.MB, CacheDir: info.Dir, CacheBytes: info.Bytes,
-		Debug: s.log.DebugEnabled()})
+	if req.CacheMB != nil || req.ClearCache {
+		// Both handed over before waiting: a size that takes long does not
+		// drop the clear.
+		if err := s.mgr.ChangeCache(ctx, req.CacheMB, req.ClearCache); err != nil {
+			s.writeError(conn, err)
+			return
+		}
+	}
+	// A debug-only change (sent at startup, with a short wait) does not
+	// need the cache's size, which takes a walk over its files.
+	debugOnly := req.Debug != nil && req.CacheMB == nil && !req.ClearCache
+	// The walk stops at the request's deadline; the size is then left out.
+	info := s.mgr.CacheSettings(ctx, !debugOnly)
+	reply := configResponse{OK: true, CacheMB: info.MB, CacheDir: info.Dir, Debug: s.log.DebugEnabled()}
+	if info.Measured {
+		reply.CacheBytes = &info.Bytes
+	}
+	s.writeJSON(conn, reply)
 }
 
 func (s *Server) resolve(ctx context.Context, conn net.Conn, req *request) {
@@ -435,10 +514,22 @@ func (s *Server) playlistDelete(ctx context.Context, conn net.Conn, req *request
 	})
 }
 
-func (s *Server) playlistRemove(ctx context.Context, conn net.Conn, req *request) {
+// playlistRemove serves playlist_remove and (checked) playlist_remove_checked,
+// whose indices are positions in the client's copy named by tracks_md5. That
+// one is an op of its own so that an older bridge refuses it ("unknown op")
+// instead of reading those indices as positions in the playlist.
+func (s *Server) playlistRemove(ctx context.Context, conn net.Conn, req *request, checked bool) {
 	if len(req.Items) == 0 {
-		s.writeError(conn, badRequest("playlist_remove needs a non-empty items array"))
+		s.writeError(conn, badRequest(req.Op+" needs a non-empty items array"))
 		return
+	}
+	var copyMD5, copyRev *string
+	if checked {
+		if req.TracksMD5 == nil || *req.TracksMD5 == "" {
+			s.writeError(conn, badRequest("playlist_remove_checked needs tracks_md5"))
+			return
+		}
+		copyMD5, copyRev = req.TracksMD5, req.Revision
 	}
 	items := make([]spotifyx.PlaylistItemRef, len(req.Items))
 	for i, item := range req.Items {
@@ -449,7 +540,7 @@ func (s *Server) playlistRemove(ctx context.Context, conn net.Conn, req *request
 		items[i] = spotifyx.PlaylistItemRef{URI: item.URI, Index: *item.Index}
 	}
 
-	res, err := s.mgr.PlaylistRemove(ctx, req.Playlist, items, req.DryRun)
+	res, err := s.mgr.PlaylistRemove(ctx, req.Playlist, items, copyMD5, copyRev, req.DryRun)
 	if err != nil {
 		s.writeError(conn, err)
 		return
@@ -676,6 +767,10 @@ func (s *Server) writeJSON(w io.Writer, v any) error {
 		return err
 	}
 	raw = append(raw, '\n')
+	if c, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = c.SetWriteDeadline(time.Now().Add(replyWriteTimeout))
+		defer c.SetWriteDeadline(time.Time{})
+	}
 	_, err = w.Write(raw)
 	return err
 }
@@ -683,7 +778,14 @@ func (s *Server) writeJSON(w io.Writer, v any) error {
 func (s *Server) writeError(w io.Writer, err error) {
 	code := codeFor(err)
 	s.log.Debugf("error (%s): %v", code, err)
-	resp := errorResponse{OK: false, Error: err.Error(), Code: code}
+	msg := err.Error()
+	// A session that could not be created keeps its own text (the component
+	// shows it as "connecting failed"), even when its attempts timed out.
+	if timeout, ok := spotifyx.TimeoutMessage(err); ok && !spotifyx.IsConnectError(err) &&
+		(code == CodeInternal || code == CodeUnavailable) {
+		code, msg = CodeUnavailable, timeout
+	}
+	resp := errorResponse{OK: false, Error: msg, Code: code}
 	var ce *spotifyx.CodedError
 	if errors.As(err, &ce) {
 		resp.RetryAfter = ce.RetryAfter
@@ -739,8 +841,8 @@ func describe(req *request) string {
 		return fmt.Sprintf("playlist_rename %s to %q (dry_run=%v)", req.Playlist, req.Name, req.DryRun)
 	case "playlist_delete":
 		return fmt.Sprintf("playlist_delete %s (dry_run=%v)", req.Playlist, req.DryRun)
-	case "playlist_remove":
-		return fmt.Sprintf("playlist_remove %s with %d items (dry_run=%v)", req.Playlist, len(req.Items), req.DryRun)
+	case "playlist_remove", "playlist_remove_checked":
+		return fmt.Sprintf("%s %s with %d items (dry_run=%v)", req.Op, req.Playlist, len(req.Items), req.DryRun)
 	case "search":
 		return fmt.Sprintf("search %q (limit %d)", req.Query, requestedLimit(req))
 	case "report_play":

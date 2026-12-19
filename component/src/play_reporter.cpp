@@ -8,6 +8,7 @@
 // The preference "Report plays to Spotify" (cfg_report_plays) turns it off.
 
 #include "stdafx.h"
+#include "liked_cache.h"
 
 #include "component_helpers.h"
 #include "config.h"
@@ -69,12 +70,21 @@ bool shuffle_active() {
 	return order.find_first("Shuffle") != pfc_infinite || order.find_first("Random") != pfc_infinite;
 }
 
-void send(flp::play_report report) {
-	fb2k::splitTask([report = std::move(report)] {
+// `account`: the account epoch the play started under (liked_cache_account).
+void send(flp::play_report report, unsigned account) {
+	fb2k::splitTask([report = std::move(report), account] {
 		const flp::cancel_token cancel = flp::app_cancel_token();
+		// A play of an account logged out meanwhile is not reported for the
+		// account logged in now.
+		if (account != flp::liked_cache_account()) return;
 		try {
 			flp::init_bridge_paths();
 			flp::bridge_process::instance().ensure_running(cancel);
+			// Checked again: a login restarts the bridge with the next account.
+			if (account != flp::liked_cache_account()) {
+				console::print("foo_librespot: not reporting a play started before the Spotify account changed");
+				return;
+			}
 			// Sent once. A timeout after the request left is not retried either:
 			// Spotify may already have counted it.
 			flp::bridge_client().report_play(report, cancel);
@@ -116,6 +126,7 @@ public:
 		item.report.reason_start = flp::reason_start_word(start);
 		item.report.context_uri = playing_context();
 		item.report.shuffle = shuffle_active();
+		item.account = flp::liked_cache_account();
 		if (const auto info = track->get_info_ref(); info.is_valid()) {
 			const double length = info->info().get_length();
 			if (length > 0) item.report.duration_ms = static_cast<long long>(std::llround(length * 1000.0));
@@ -167,6 +178,7 @@ private:
 		flp::play_report report;
 		double last_position = 0;
 		double played_seconds = 0;
+		unsigned account = 0; // the account epoch the play started under
 	};
 
 	void finish(flp::play_end end) {
@@ -177,7 +189,11 @@ private:
 		const bool reached_end = end == flp::play_end::track_done;
 		if (!flp::counts_as_play(item.report.ms_played, item.report.duration_ms, reached_end)) return;
 		if (!flp::cfg_report_plays.get()) return;
-		send(std::move(item.report));
+		if (item.account != flp::liked_cache_account()) {
+			console::print("foo_librespot: not reporting a play started before the Spotify account changed");
+			return;
+		}
+		send(std::move(item.report), item.account);
 	}
 
 	std::optional<current> m_current;

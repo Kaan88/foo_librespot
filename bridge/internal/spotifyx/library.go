@@ -82,12 +82,19 @@ func IsUnsupported(err error) bool {
 // playlists, the user's playlists, saved albums and followed artists. Every
 // section is present, with an empty item list when its source is empty.
 func (m *Manager) Library(ctx context.Context) ([]Section, error) {
-	if sections, ok := m.cachedLibrary(); ok {
-		m.log.Debugf("library answered from cache (%d sections)", len(sections))
-		return sections, nil
+	// Without a session the request goes through Do even when the cache is
+	// warm: it makes the connector try again at once (a Refresh after an
+	// outage), and a library answered meanwhile would say the session is
+	// back.
+	if m.hasSession() {
+		if sections, ok := m.cachedLibrary(); ok {
+			m.log.Debugf("library answered from cache (%d sections)", len(sections))
+			return sections, nil
+		}
 	}
 
 	start := time.Now()
+	gen := m.libraryGen()
 	var sections []Section
 	err := m.Do(ctx, func(env *Env) error {
 		var err error
@@ -98,13 +105,13 @@ func (m *Manager) Library(ctx context.Context) ([]Section, error) {
 		return nil, err
 	}
 
-	m.storeLibrary(sections)
+	m.storeLibrary(sections, gen)
 	m.log.Infof("library: %s in %s", describeSections(sections), time.Since(start).Round(time.Millisecond))
 	return sections, nil
 }
 
 func (m *Manager) buildLibrary(ctx context.Context, env *Env) ([]Section, error) {
-	username := env.Session.Username()
+	username := env.Username
 
 	var (
 		collection, artistSet []collectionEntry
@@ -133,6 +140,11 @@ func (m *Manager) buildLibrary(ctx context.Context, env *Env) ([]Section, error)
 	}()
 	wg.Wait()
 
+	// A request that ended (deadline, client gone) has partial results that
+	// look like an account with less in it; they must not be cached.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if collErr != nil && artistErr != nil && rootErr != nil {
 		return nil, collErr
 	}
@@ -166,13 +178,17 @@ func (m *Manager) buildLibrary(ctx context.Context, env *Env) ([]Section, error)
 	// way whatever the account can serve.
 	m.log.Debugf("library: top tracks/artists have no reachable source on this login")
 
+	recent := m.recentlyPlayedItems(ctx, env, recentURIs, username)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return []Section{
 		{ID: "liked", Title: "Liked Songs", Items: []Item{likedItem(username, liked)}},
 		{ID: "made_for_you", Title: "Made for you", Items: madeFor},
 		{ID: "playlists", Title: "Your playlists", Items: playlists},
 		{ID: "albums", Title: "Albums", Items: itemsOrdered(albumURIs, albumByURI)},
 		{ID: "artists", Title: "Artists", Items: itemsOrdered(artistURIs, artistByURI)},
-		{ID: "recently_played", Title: "Recently played", Items: m.recentlyPlayedItems(ctx, env, recentURIs, username)},
+		{ID: "recently_played", Title: "Recently played", Items: recent},
 		{ID: "top_tracks", Title: "Top tracks", Items: []Item{}},
 		{ID: "top_artists", Title: "Top artists", Items: []Item{}},
 	}, nil
@@ -365,6 +381,9 @@ func (m *Manager) Artist(ctx context.Context, uri string) (*ArtistPage, error) {
 	if page, ok := m.artistPages.get(ref.URI); ok {
 		return page, nil
 	}
+	// A page built for a login that ended meanwhile (its country chose the
+	// top tracks) is not cached; Logout empties the cache.
+	gen := m.currentLoginGen()
 
 	start := time.Now()
 	var (
@@ -388,7 +407,7 @@ func (m *Manager) Artist(ctx context.Context, uri string) (*ArtistPage, error) {
 		artist = &meta
 		albumURIs = albumGroupURIs(meta.GetAlbumGroup())
 		singleURIs = albumGroupURIs(meta.GetSingleGroup())
-		topURIs = topTrackURIs(&meta, m.Country())
+		topURIs = topTrackURIs(&meta, env.Country())
 		return nil
 	})
 	if err != nil {
@@ -414,7 +433,9 @@ func (m *Manager) Artist(ctx context.Context, uri string) (*ArtistPage, error) {
 	err = m.Do(ctx, func(env *Env) error {
 		albumByURI = m.albumItems(ctx, env, albumURIs)
 		singleByURI = m.albumItems(ctx, env, singleURIs)
-		return nil
+		// Items that could not be fetched in time come back nameless; such
+		// a page must not be cached.
+		return ctx.Err()
 	})
 	if err != nil {
 		return nil, err
@@ -426,7 +447,7 @@ func (m *Manager) Artist(ctx context.Context, uri string) (*ArtistPage, error) {
 		Albums:    itemsOrdered(albumURIs, albumByURI),
 		Singles:   itemsOrdered(singleURIs, singleByURI),
 	}
-	m.artistPages.put(ref.URI, page)
+	m.putArtistPage(ref.URI, page, gen)
 	m.log.Infof("artist %s: %d top tracks, %d albums, %d singles in %s",
 		page.Artist.Name, len(page.TopTracks), len(page.Albums), len(page.Singles),
 		time.Since(start).Round(time.Millisecond))
@@ -472,6 +493,13 @@ func topTrackURIs(artist *metadatapb.Artist, country string) []string {
 	return uris
 }
 
+// hasSession reports whether a session is published (connected).
+func (m *Manager) hasSession() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.env != nil
+}
+
 func (m *Manager) cachedLibrary() ([]Section, bool) {
 	m.libMu.Lock()
 	defer m.libMu.Unlock()
@@ -481,9 +509,20 @@ func (m *Manager) cachedLibrary() ([]Section, bool) {
 	return m.libSections, true
 }
 
-func (m *Manager) storeLibrary(sections []Section) {
+// libraryGen counts invalidations: a library built before one (a logout, a
+// write) is not stored over it.
+func (m *Manager) libraryGen() uint64 {
 	m.libMu.Lock()
 	defer m.libMu.Unlock()
+	return m.libGen
+}
+
+func (m *Manager) storeLibrary(sections []Section, gen uint64) {
+	m.libMu.Lock()
+	defer m.libMu.Unlock()
+	if gen != m.libGen {
+		return
+	}
 	m.libSections = sections
 	m.libAt = time.Now()
 }

@@ -66,6 +66,14 @@ func (c *lru[K, V]) put(k K, v V) {
 	}
 }
 
+// clear drops every entry.
+func (c *lru[K, V]) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	c.byKey = make(map[K]*list.Element, c.cap)
+}
+
 func (c *lru[K, V]) length() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -102,6 +110,8 @@ func (c *ttlLRU[K, V]) get(k K) (V, bool) {
 	}
 	return e.val, true
 }
+
+func (c *ttlLRU[K, V]) clear() { c.lru.clear() }
 
 func (c *ttlLRU[K, V]) put(k K, v V) {
 	c.lru.put(k, ttEntry[V]{val: v, expires: c.now().Add(c.ttl)})

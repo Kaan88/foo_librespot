@@ -1,10 +1,13 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
+	"foo_librespot/bridge/internal/logging"
 	"foo_librespot/bridge/internal/spotifyx"
 )
 
@@ -22,6 +25,15 @@ func TestV5RequestParsing(t *testing.T) {
 	}
 	if req.Items[0].Index == nil || *req.Items[0].Index != 3 || req.Items[1].Index != nil {
 		t.Errorf("items = %+v", req.Items)
+	}
+
+	req = request{}
+	if err := json.Unmarshal([]byte(`{"op":"playlist_remove_checked","playlist":"spotify:playlist:x","items":[{"uri":"spotify:track:a","index":0}],"tracks_md5":"AB"}`), &req); err != nil ||
+		req.TracksMD5 == nil || *req.TracksMD5 != "AB" || len(req.Items) != 1 {
+		t.Errorf("playlist_remove_checked request = %+v, %v", req, err)
+	}
+	if _, ok := opDeadlines["playlist_remove_checked"]; !ok {
+		t.Error("playlist_remove_checked has no deadline")
 	}
 
 	req = request{}
@@ -64,5 +76,30 @@ func TestV5ResponseShapes(t *testing.T) {
 	if !strings.Contains(string(raw), `"dry_run":true`) || !strings.Contains(string(raw), `"requests":`) ||
 		strings.Contains(string(raw), `"playlist"`) {
 		t.Errorf("playlist create dry run = %s", raw)
+	}
+}
+
+// Checked removals refused before the manager is asked (Fable round 17).
+func TestCheckedRemovalRequests(t *testing.T) {
+	fake := newFakeSessions()
+	log := logging.New(io.Discard, false)
+	mgr := spotifyx.NewManagerForTest(context.Background(), log, testCreds(), fake.open)
+	defer mgr.Close()
+	srv := NewServer(context.Background(), log, mgr)
+	for _, c := range []struct{ payload, want string }{
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","index":0}]}`, "needs tracks_md5"},
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","index":0}],"tracks_md5":""}`, "needs tracks_md5"},
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","index":0}],"tracks_md5":null}`, "needs tracks_md5"},
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[],"tracks_md5":"AB"}`, "playlist_remove_checked needs a non-empty items array"},
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC"}],"tracks_md5":"AB"}`, "index"},
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","index":0}],"tracks_md5":5}`, "invalid JSON"},
+		// "revision" is read as a string: a number is refused.
+		{`{"op":"playlist_remove_checked","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","index":0}],"tracks_md5":"AB","revision":5}`, "invalid JSON"},
+		{`{"op":"playlist_remove","playlist":"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M","items":[]}`, "playlist_remove needs a non-empty items array"},
+	} {
+		line := ask(t, srv, c.payload)
+		if !strings.Contains(line, `"ok":false`) || !strings.Contains(line, "bad_request") || !strings.Contains(line, c.want) {
+			t.Errorf("%s\n -> %s (want bad_request with %q)", c.payload, line, c.want)
+		}
 	}
 }

@@ -119,11 +119,18 @@ the last applied revision, the Spotify name and the library revision.
   playlist is kept, and the link and the lock are removed.
 - Removing tracks: select them in the foobar2000 copy of a synced Spotify
   playlist and choose **Remove from Spotify playlist** (Spotify submenu). The
-  component sends each track's URI and its position in the foobar2000
-  playlist; the bridge verifies them against Spotify's current revision,
-  removes them there, and the returned revision is stored so the next sync
-  does not put them back. Albums, Liked Songs, radio and detached playlists
-  are not offered.
+  component sends each track's URI, its position in the foobar2000 copy, the
+  copy's MD5 and the revision it was synced at (`playlist_remove_checked`).
+  The bridge removes them only while Spotify's playlist still matches that
+  copy (and, for a track that is in it more than once, is still at that
+  revision); otherwise nothing is removed and the playlist is to be synced
+  first. The foobar2000 copy is then edited the same way and synced again.
+  Albums, Liked Songs, radio and detached playlists are not offered. Since
+  0.4.3 the command is offered only for the active playlist's selection
+  (a playlist view's menu, or a keyboard shortcut pressed in one): menus
+  built for other items (the Playlist Manager, playlist tabs, now playing,
+  the library, a panel or toolbar button that passes no caller) do not offer
+  it, so it never acts on a selection they did not show.
 - Playlists without the context property are never touched.
 
 ## Now-playing scripts: Spotify fields

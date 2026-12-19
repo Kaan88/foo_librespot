@@ -157,8 +157,11 @@ go-librespot's audio cache stores the **encrypted** audio files as the CDN serve
 `{"op":"config","cache_mb":1024,"clear_cache":true}` -> `{"ok":true,"cache_mb":1024,"cache_dir":"C:\\Users\\...\\foo_librespot\\cache","cache_bytes":9177336}`
 
 - `cache_mb` (optional, int 0..1048576): sets the limit; `0` turns the cache off. Takes effect for the next `open`; streams that are already running are not touched. The bridge replaces its stream factory in place; the Spotify session stays up.
-- `clear_cache` (optional, bool): deletes every cached file (done after `cache_mb` when both are given). Files of a stream that is playing right now cannot be deleted on Windows; the reply is then `internal` with a message saying so, and everything else is deleted anyway.
+- `clear_cache` (optional, bool): deletes every cached file; with `cache_mb`, the cache is then rebuilt with the new size (since 0.4.3 the files are deleted first, and the end state is the same). Files of a stream that is playing right now cannot be deleted on Windows; the reply is then `internal` with a message saying so, and everything else is deleted anyway.
 - With neither field the request only reports the state. `cache_bytes` is the size of the cached audio on disk.
+- `cache_bytes` is left out of the reply to a request that only sets `debug` (v6): measuring it walks the cache. Since 0.4.3 it is also left out when that walk did not finish within the request.
+- Since 0.4.3 a `config` request is bounded at 25 s and then fails with `unavailable`. Cache changes run one at a time, and the last `cache_mb` sent always wins: a change that is not done in time (checking the cache walks and prunes every file) still applies when it is ready, and one that times out waiting for another change is applied right after it. `cache_mb` and `clear_cache` in one request are both handed to the cache before the bridge waits, so a size that runs out of time does not drop the clear. `clear_cache` is carried out also when its request ends first (it stops only when the bridge shuts down), and clears sent while one waits are done once; the cache is then rebuilt with the size in use (a size that failed stays off). A cache folder whose `audio` is not a plain folder (a file, or a link or junction made to move the cache, which go-librespot's size limit cannot see through) is not used: no cache is built on it, nothing behind it is deleted or counted, a clear or size change replies `internal`, and the reply leaves out `cache_bytes`. A cache that is already running when its `audio` folder is found to be a link or junction (by a clear, a size change, or a `config` request that reads the cache's size) is turned off, and `cache_mb` then reports `0` until a size is applied again on a usable folder. `debug` is applied before the cache change, also when that fails. A client must not touch the cache folder itself while a running bridge may still be working on it (after such a failure).
+- Since 0.4.3 the bridge checks the cache given with `--cache-mb` in the background: it answers requests at once, and the session uses the cache once it is ready.
 - `bad_request` for a `cache_mb` out of range. A bridge older than v4 answers `bad_request` ("unknown op").
 
 `status` gains two optional fields: `"product":"premium"` (account product type from the accesspoint's product-info packet; absent until known) and `"last_error_code":"premium_required"` (the error code that classifies `last_error`, when one applies).
@@ -255,6 +258,8 @@ Everything below is additive: all earlier requests and fields stay as they are.
 {"op":"playlist_delete","playlist":"spotify:playlist:ID"} -> {"ok":true}
 {"op":"playlist_remove","playlist":"spotify:playlist:ID",
  "items":[{"uri":"spotify:track:ID","index":3},...]} -> {"ok":true,"revision":"..."}
+{"op":"playlist_remove_checked","playlist":"spotify:playlist:ID",
+ "items":[{"uri":"spotify:track:ID","index":2},...],"tracks_md5":"...","revision":"..."} -> {"ok":true,"revision":"..."}
 ```
 
 - `playlist_create` posts a playlist4 `ListUpdateRequest` carrying the name to
@@ -269,10 +274,25 @@ Everything below is additive: all earlier requests and fields stay as they are.
 - `playlist_remove` sends `REM` ops by index, highest index first. An item
   whose `uri` sits at its `index` in the playlist's current revision is removed
   there. Otherwise, if the `uri` is in the playlist exactly once, that position
-  is used (a client's copy can leave out entries it cannot play, so its
-  positions may be lower). A `uri` that is missing, or that is there several
-  times and not at `index`, answers `bad_request` and nothing is removed, so the
-  wrong track is never removed. `index` is mandatory.
+  is used. A `uri` that is missing, or that is there several times and not at
+  `index`, answers `bad_request` and nothing is removed. `index` is mandatory.
+- `playlist_remove_checked` (since 0.4.3) is for a client that keeps a copy of
+  the playlist which leaves out what it cannot play, such as episodes. Its
+  `index` is a position in that copy, and `tracks_md5` (mandatory) is the hex
+  MD5, either case, of the copy: every track URI followed by `\n`. The copy
+  must match the playlist's `spotify:track:` entries now (also on the retry
+  after a 409); if it does not, nothing is removed and the reply is
+  `bad_request` ("the playlist changed on Spotify since it was synced"): its
+  positions say nothing, and even a `uri` now in the playlist once may be the
+  occurrence the user meant to keep. An item whose `uri` is not at its
+  position among those entries answers `bad_request` as well. A `uri` that is
+  among those entries more than once also needs `revision` (optional
+  otherwise): the playlist revision the copy was synced at, as `resolve`
+  reported it (`context.revision`). It must be the playlist's current one,
+  since entries can move (an episode between two copies of a track) without
+  changing the order of the tracks; otherwise `bad_request`, sync first. It is an op of
+  its own so that an older bridge refuses it (`unknown op`) instead of reading
+  the copy's positions as positions in the playlist.
 - Every one of these takes `"dry_run":true` and returns the request instead:
   `playlist_create` answers `{"ok":true,"dry_run":true,"requests":[<create request>]}`
   (the rootlist change needs the id Spotify assigns, so it is not previewed);
@@ -308,6 +328,19 @@ A bridge started before the user logged in now picks up `credentials.json`
 by itself (checked at most once a second, when `status` is asked or a request
 needs a session), so no restart is needed after `--login`.
 
+Since 0.4.3 a logged-in bridge also reads `credentials.json` again before each
+new Spotify session after its first (waiting at most 2 s; one read at a time).
+A newer login of the same account found there is used from then on, so a user
+who logs in again as the same account keeps the running bridge and its
+playback. A login of another account is not picked up this way: the bridge
+keeps its account until it restarts.
+
+Since 0.4.3 the file is read in the background, once for all requests that ask
+meanwhile; `status` waits at most 1 s for it. If the read is still going on
+then, the reply is `"logged_in":false` with `"state":"connecting"` and
+`last_error` "reading the stored login": not known to be logged out yet, so a
+client asks again instead of treating it as logged out.
+
 ### shutdown
 
 ```
@@ -329,6 +362,15 @@ started without `--parent-pid` accepts it from any client.
 Closes the session, forgets the login and deletes `credentials.json`. Requests
 that need a session answer `not_logged_in` until the user logs in again (which
 the bridge then picks up by itself, see above).
+
+Since 0.4.3 the login ends at once, and from then on this bridge treats every
+login saved before the logout began as logged out, also if its file could not
+be deleted. The file is deleted only if it holds such a login (one saved after
+the logout began, by `login`, is kept). Every error reply starts with "logged
+out, but": the login has ended and only the file is left. If deleting takes
+longer than 10 s, the reply says so and the deletion goes on in the background
+(its outcome is logged). A file that could not be deleted is picked up again by
+the next bridge started.
 
 ### liked
 

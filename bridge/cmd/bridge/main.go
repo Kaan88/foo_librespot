@@ -119,12 +119,9 @@ func run(args []string) int {
 		dir = defaultCacheDir()
 	}
 	mgr.SetCacheDir(dir)
-	if *cacheMB < 0 {
-		*cacheMB = 0
-	}
-	if err := mgr.ConfigureCache(*cacheMB); err != nil {
-		log.WithError(err).Warnf("audio cache disabled")
-	}
+	// Checked in the background (a walk over every cached file): the pipe
+	// is ready at once, and the session gets the cache when it is.
+	mgr.StartCache(*cacheMB)
 	mgr.Start()
 	defer mgr.Close()
 
@@ -139,7 +136,10 @@ func run(args []string) int {
 		return 1
 	}
 
-	srv.Wait(3 * time.Second)
+	// The component terminates its bridge 3 s after asking it to stop;
+	// Manager.Close (deferred) takes up to 1 s more, and writing what is
+	// left of the log up to 0.5 s.
+	srv.Wait(time.Second)
 	log.Infof("bridge stopped")
 	return 0
 }
@@ -202,8 +202,13 @@ func openLog(debug bool) (*logging.Logger, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	log := logging.New(f, debug)
-	return log, func() { _ = f.Close() }, nil
+	// Written in the background: a stalled disk must not hold up a reply, a
+	// logout or the shutdown.
+	async := logging.NewAsync(f, 1024, "pid="+strconv.Itoa(os.Getpid()))
+	log := logging.New(async, debug)
+	// Closing flushes and closes the file, waiting at most 0.5 s (exiting
+	// closes it otherwise).
+	return log, func() { async.Close(500 * time.Millisecond) }, nil
 }
 
 // pipeAlive reports whether a server is accepting connections on path. A

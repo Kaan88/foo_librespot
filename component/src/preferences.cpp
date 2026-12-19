@@ -4,6 +4,7 @@
 #include "config.h"
 #include "resource.h"
 
+#include "bridge/json.h"
 #include "bridge/process.h"
 #include "liked_cache.h"
 
@@ -12,7 +13,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <mutex>
 #include <cstdio>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,7 +31,97 @@ const GUID guid_preferences_page = { 0x1d0f4a6c, 0x77b1, 0x4a5e, { 0x8e, 0x0e, 0
 struct status_state {
 	std::atomic<HWND> target{ nullptr };
 	std::atomic<uint64_t> generation{ 0 };
+	// Bumped by every cache action, so an older one's text (a slow size
+	// measurement) does not overwrite a newer one's.
+	std::atomic<uint64_t> cache_generation{ 0 };
 };
+
+// Cache sizes are handed over one at a time, and one that a newer Apply (of
+// any preferences page, also one opened later) replaced before its turn is
+// skipped: the bridge and the next spawn end up with the size saved last.
+std::mutex g_cache_apply_mutex;
+
+// One login helper at a time (any preferences page): each decides from its
+// own probe whether the bridge must restart, which two at once get wrong.
+std::atomic<bool> g_login_open{ false };
+
+// Reads `path` whole (at most 1 MiB). False on failure; `busy` then says it
+// was a sharing or lock violation (another program holds the file for a
+// moment), worth trying again.
+bool read_whole_file(const std::wstring& path, std::string& text, bool& busy) {
+	busy = false;
+	text.clear();
+	const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		const DWORD code = GetLastError();
+		busy = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
+		return false;
+	}
+	bool ok = true;
+	char chunk[4096];
+	for (;;) {
+		DWORD got = 0;
+		if (!ReadFile(file, chunk, sizeof(chunk), &got, nullptr)) {
+			const DWORD code = GetLastError();
+			busy = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
+			ok = false;
+			break;
+		}
+		if (got == 0) break; // end of file
+		text.append(chunk, got);
+		if (text.size() > (1u << 20)) { // not a login file
+			ok = false;
+			break;
+		}
+	}
+	CloseHandle(file);
+	return ok;
+}
+
+// The "username" of the stored login (%APPDATA%\foo_librespot\credentials.json)
+// read now; empty if it cannot be read. A file another program holds for a
+// moment (a scanner) is tried again for up to a second.
+std::string read_saved_username_now() {
+	wchar_t buffer[MAX_PATH * 2] = {};
+	const DWORD length = GetEnvironmentVariableW(L"APPDATA", buffer,
+		static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0])));
+	if (length == 0 || length >= sizeof(buffer) / sizeof(buffer[0])) return std::string();
+	const std::wstring path = std::wstring(buffer, length) + L"\\foo_librespot\\credentials.json";
+	std::string text;
+	bool read = false;
+	for (int attempt = 0; attempt < 10 && !read; ++attempt) {
+		if (attempt > 0) Sleep(100);
+		bool busy = false;
+		read = read_whole_file(path, text, busy);
+		if (!read && !busy) return std::string();
+	}
+	if (!read) return std::string();
+	flp::json::value parsed;
+	std::string error;
+	if (!flp::json::parse(text, parsed, error)) return std::string();
+	return parsed.get_string("username");
+}
+
+// read_saved_username_now on a thread of its own, waited for at most 2 s: a
+// stalled network profile folder must not hold the login task (foobar2000
+// waits for its tasks when it quits). False if unknown.
+bool read_saved_username(std::string& out) {
+	auto result = std::make_shared<std::promise<std::string>>();
+	std::future<std::string> answer = result->get_future();
+	std::thread([result] { result->set_value(read_saved_username_now()); }).detach();
+	if (answer.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return false;
+	out = answer.get();
+	return !out.empty();
+}
+
+bool same_account(const std::string& a, const std::string& b) {
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+		return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+	});
+}
+std::atomic<uint64_t> g_cache_apply_generation{ 0 };
 
 // Plain Win32 preferences page; no ATL/WTL dependency.
 class preferences_instance : public preferences_page_instance {
@@ -201,36 +297,71 @@ private:
 	void apply_cache_selection() {
 		const int mb = selected_cache_mb();
 		flp::cfg_cache_mb.set(static_cast<t_uint32>(mb));
-		fb2k::splitTask([mb] {
+		const std::shared_ptr<status_state> state = m_status;
+		const uint64_t generation = ++state->cache_generation;
+		const uint64_t applyGeneration = ++g_cache_apply_generation;
+		fb2k::splitTask([mb, state, generation, applyGeneration] {
 			flp::config_result result;
 			std::string error;
-			flp::apply_cache_setting(mb, false, result, error);
+			bool bridgeFailed = false;
+			bool failed = false;
+			{
+				std::lock_guard<std::mutex> lock(g_cache_apply_mutex);
+				if (g_cache_apply_generation.load() != applyGeneration) return; // replaced
+				failed = !flp::apply_cache_setting(mb, false, result, error, &bridgeFailed) && bridgeFailed;
+			}
+			if (flp::app_is_quitting()) return;
+			// Shown after the change, so the size line cannot overtake it. A
+			// running bridge that refused the size, is busy, or is still
+			// working on it is said so instead of a size it may not have.
+			const std::string text = "Cache size not applied yet: " + error;
+			fb2k::inMainThread([state, generation, failed, text] {
+				if (state->cache_generation.load() != generation) return;
+				HWND target = state->target.load();
+				if (target == nullptr || !IsWindow(target)) return;
+				if (failed) {
+					SetDlgItemTextW(target, IDC_CACHE_INFO, flp::wide_from_utf8(text).c_str());
+					return;
+				}
+				auto* self = reinterpret_cast<preferences_instance*>(GetWindowLongPtrW(target, GWLP_USERDATA));
+				if (self != nullptr) self->refresh_cache_info();
+			});
 		});
-		refresh_cache_info();
 	}
 
 	void on_clear_cache() {
 		set_cache_info_text("Clearing the cache...");
 		const std::shared_ptr<status_state> state = m_status;
-		fb2k::splitTask([state] {
+		const uint64_t generation = ++state->cache_generation;
+		fb2k::splitTask([state, generation] {
 			flp::config_result result;
 			std::string error;
 			std::string text;
 			const std::string dir = flp::default_cache_dir();
 			// A running bridge clears through its own bookkeeping; with none
-			// running (or an old one) the folder is emptied directly.
-			bool done = flp::apply_cache_setting(-1, true, result, error);
-			if (!done) {
-				std::string folderError;
-				done = flp::clear_cache_folder(dir, folderError);
-				if (!done) error = folderError;
-			}
-			if (done) {
-				text = "Cache cleared.";
+			// running (or an old one) the folder is emptied directly. A bridge
+			// that failed or ran out of time may still be working on the
+			// cache: its folder is left to it.
+			bool bridgeFailed = false;
+			bool done = flp::apply_cache_setting(-1, true, result, error, &bridgeFailed);
+			if (!done && bridgeFailed) {
+				text = "The cache was not fully cleared: " + error;
 			} else {
-				text = "Some cached files could not be deleted (in use?): " + error;
+				if (!done) {
+					std::string folderError;
+					done = flp::clear_cache_folder(dir, folderError);
+					if (!done) error = folderError;
+				}
+				if (done) {
+					text = "Cache cleared.";
+				} else {
+					// The folder's own text: files in use, or a folder that
+					// cannot be used.
+					text = "The cache was not fully cleared: " + error;
+				}
 			}
-			fb2k::inMainThread([state, text] {
+			fb2k::inMainThread([state, generation, text] {
+				if (state->cache_generation.load() != generation) return;
 				HWND target = state->target.load();
 				if (target == nullptr || !IsWindow(target)) return;
 				SetDlgItemTextW(target, IDC_CACHE_INFO, flp::wide_from_utf8(text).c_str());
@@ -246,20 +377,28 @@ private:
 	void refresh_cache_info() {
 		if (m_wnd == nullptr) return;
 		const std::shared_ptr<status_state> state = m_status;
-		fb2k::splitTask([state] {
+		const uint64_t generation = ++state->cache_generation;
+		fb2k::splitTask([state, generation] {
 			flp::config_result result;
 			std::string error;
 			long long bytes = 0;
+			bool measured = true;
 			if (flp::bridge_process::instance().pipe_reachable(0) &&
 				flp::apply_cache_setting(-1, false, result, error)) {
+				// A bridge that could not measure in time leaves the size out.
 				bytes = result.cache_bytes;
+				measured = result.has_cache_bytes;
 			} else {
-				bytes = flp::cache_folder_bytes(flp::default_cache_dir());
+				bytes = flp::cache_folder_bytes(flp::default_cache_dir(), &measured);
 			}
-			char buffer[96];
-			std::snprintf(buffer, sizeof(buffer), "%.1f MB cached", static_cast<double>(bytes) / (1024.0 * 1024.0));
-			const std::string text = buffer;
-			fb2k::inMainThread([state, text] {
+			std::string text = "Cache size not measured (the cache is busy or cannot be read)";
+			if (measured) {
+				char buffer[96];
+				std::snprintf(buffer, sizeof(buffer), "%.1f MB cached", static_cast<double>(bytes) / (1024.0 * 1024.0));
+				text = buffer;
+			}
+			fb2k::inMainThread([state, generation, text] {
+				if (state->cache_generation.load() != generation) return;
 				HWND target = state->target.load();
 				if (target == nullptr || !IsWindow(target)) return;
 				SetDlgItemTextW(target, IDC_CACHE_INFO, flp::wide_from_utf8(text).c_str());
@@ -316,9 +455,14 @@ private:
 	}
 
 	void on_login() {
+		if (g_login_open.exchange(true)) {
+			set_status_text("A login window is already open. Complete or close it first.");
+			return;
+		}
 		std::string error;
 		std::intptr_t process = 0;
 		if (flp::bridge_process::instance().launch_login(error, &process)) {
+			if (process == 0) g_login_open = false; // cannot tell when it ends
 			++m_status->generation; // keep a pending status probe from overwriting this
 			set_status_text("A login window was opened. Complete the Spotify login there; "
 							"the status updates when it closes.");
@@ -326,13 +470,86 @@ private:
 				// The status refreshes by itself once the login window closes.
 				const std::shared_ptr<status_state> state = m_status;
 				fb2k::splitTask([state, process] {
+					// Ends the "login open" state on every path out.
+					struct login_closed {
+						~login_closed() { g_login_open = false; }
+					} closed;
+					// The bridge as the login began, before it can be saved:
+					// which process serves the pipe, and on which account.
+					flp::bridge_status before;
+					std::string beforeError;
+					const bool beforeProbed = flp::bridge_process::instance().probe(before, beforeError, 800);
 					bool exited = false;
 					try {
 						exited = flp::wait_process_exit(process, flp::app_cancel_token());
 					} catch (...) {
 					}
+					unsigned long code = 1;
+					const bool loggedIn = exited && flp::process_exit_code(process, code) && code == 0;
 					flp::close_process_handle(process);
 					if (!exited || flp::app_is_quitting()) return;
+					// A running bridge that is logged in keeps that account
+					// until it restarts. Asked now: one that was not logged in
+					// reads the saved login for this status and answers with
+					// it. Two decisions:
+					// - The bridge is kept when it answers on the saved
+					//   account and Spotify has not refused its login: it keeps
+					//   playing, and uses the new login for its next session
+					//   (since 0.4.3 it reads the saved login again before each
+					//   one). Otherwise ours is restarted (the next request
+					//   starts it again with the saved login) unless it picks
+					//   the login up itself; one of another process is left
+					//   alone.
+					// - What was read for the account so far stays valid only
+					//   when, besides, the same bridge process served the pipe
+					//   as the login began and was then on that account or not
+					//   logged in. Otherwise it is dropped first, so nothing
+					//   started under the last account reaches the new one.
+					bool keepBridge = false;
+					bool keepAccount = false;
+					bool picksItUp = false;
+					bool probed = false;
+					if (loggedIn) {
+						std::string saved;
+						const bool known = read_saved_username(saved);
+						flp::bridge_status now;
+						std::string probeError;
+						probed = flp::bridge_process::instance().probe(now, probeError, 800);
+						if (probed && !now.logged_in && now.state != "connecting") {
+							// The bridge rereads the login file at most once a
+							// second: asked again after that before it is taken
+							// as logged out.
+							Sleep(1100);
+							if (flp::app_is_quitting()) return;
+							probed = flp::bridge_process::instance().probe(now, probeError, 800);
+						}
+						// A refused login (rejected, or no Premium) has no
+						// playback to keep; a restart uses the new one at once.
+						const bool refused = now.last_error_code == "not_logged_in" ||
+							now.last_error_code == "premium_required";
+						const bool sameProcess = beforeProbed && before.pid != 0 && now.pid == before.pid;
+						const bool sameBefore = !before.logged_in || same_account(before.username, saved);
+						keepBridge = probed && now.logged_in && known && same_account(now.username, saved) &&
+							!refused;
+						keepAccount = keepBridge && sameProcess && sameBefore;
+						picksItUp = probed && !now.logged_in && now.state != "connecting";
+					}
+					if (loggedIn && !keepAccount) {
+						flp::liked_cache_clear();
+					}
+					if (loggedIn && !keepBridge && !picksItUp) {
+						const auto stopped = flp::bridge_process::instance().stop_owned();
+						if (stopped == flp::bridge_process::stop_result::failed) {
+							console::print("foo_librespot: logged in, but the bridge could not be "
+										   "restarted; it keeps the previous login until it restarts");
+						} else if (stopped == flp::bridge_process::stop_result::not_ours && probed) {
+							console::print("foo_librespot: logged in; the running bridge belongs to "
+										   "another process and keeps its account until it restarts");
+						}
+						// And again: anything started on the old bridge while
+						// it stopped.
+						flp::liked_cache_clear();
+					}
 					flp::liked_cache_refresh_async();
 					fb2k::inMainThread([state] {
 						HWND target = state->target.load();
@@ -344,6 +561,7 @@ private:
 				});
 			}
 		} else {
+			g_login_open = false;
 			set_status_text("Could not start the login helper: " + error);
 			popup_message::g_show(error.c_str(), "Spotify", popup_message::icon_error);
 		}
@@ -359,10 +577,11 @@ private:
 		const std::shared_ptr<status_state> state = m_status;
 		fb2k::splitTask([state] {
 			std::string error;
-			const bool ok = flp::log_out_spotify(error);
+			bool ended = false;
+			const bool ok = flp::log_out_spotify(error, &ended);
 			if (flp::app_is_quitting()) return;
-			fb2k::inMainThread([state, ok, error] {
-				if (ok) console::print("foo_librespot: logged out of Spotify");
+			fb2k::inMainThread([state, ok, ended, error] {
+				if (ok || ended) console::print("foo_librespot: logged out of Spotify");
 				HWND target = state->target.load();
 				if (target == nullptr || !IsWindow(target)) return;
 				auto* self = reinterpret_cast<preferences_instance*>(
@@ -370,6 +589,12 @@ private:
 				if (self == nullptr) return;
 				if (ok) {
 					self->refresh_status();
+				} else if (ended) {
+					// Logged out; only the stored file is left (its text
+					// starts "logged out, but ...").
+					std::string text = error;
+					if (!text.empty() && text[0] >= 'a' && text[0] <= 'z') text[0] = static_cast<char>(text[0] - 'a' + 'A');
+					self->set_status_text(text);
 				} else {
 					self->set_status_text("Logging out failed: " + error);
 				}
@@ -399,6 +624,9 @@ private:
 			if (!flp::bridge_process::instance().probe(status, error, 800)) {
 				text = "Bridge not running. It starts automatically when a Spotify track is "
 					   "played; use Log in... to sign in first.";
+			} else if (!status.logged_in && status.state == "connecting") {
+				// 0.4.3: the stored login is still being read.
+				text = "Bridge running, reading the stored login... Click Refresh in a moment.";
 			} else if (!status.logged_in) {
 				const std::string version =
 					status.version.empty() ? std::string() : " v" + status.version;

@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the bridge implementation version reported by status.
-const Version = "0.4.2"
+const Version = "0.4.3"
 
 // Error codes of the protocol.
 const (
@@ -39,8 +39,12 @@ type request struct {
 	Playlist string `json:"playlist"`
 	Name     string `json:"name"`
 	DryRun   bool   `json:"dry_run"`
-	// Items belongs to playlist_remove.
-	Items []playlistItemRef `json:"items"`
+	// Items belongs to playlist_remove and playlist_remove_checked;
+	// TracksMD5 (the client copy's, which the indices are in) and Revision
+	// (the revision that copy was synced at) to the latter.
+	Items     []playlistItemRef `json:"items"`
+	TracksMD5 *string           `json:"tracks_md5"`
+	Revision  *string           `json:"revision"`
 	// CacheMB, ClearCache and Debug belong to config.
 	CacheMB    *int  `json:"cache_mb"`
 	ClearCache bool  `json:"clear_cache"`
@@ -84,10 +88,11 @@ type statusResponse struct {
 
 // configResponse answers the config op with the cache state.
 type configResponse struct {
-	OK         bool   `json:"ok"`
-	CacheMB    int    `json:"cache_mb"`
-	CacheDir   string `json:"cache_dir"`
-	CacheBytes int64  `json:"cache_bytes"`
+	OK       bool   `json:"ok"`
+	CacheMB  int    `json:"cache_mb"`
+	CacheDir string `json:"cache_dir"`
+	// CacheBytes is left out when it was not measured (a debug-only change).
+	CacheBytes *int64 `json:"cache_bytes,omitempty"`
 	Debug      bool   `json:"debug,omitempty"`
 }
 
@@ -225,6 +230,12 @@ func codeFor(err error) string {
 	switch {
 	case errors.As(err, &ae):
 		return ae.code
+	// Before anything it may wrap (a refused revision read is bad input):
+	// the write itself was applied.
+	case errors.As(err, new(*spotifyx.PartialWriteError)):
+		return CodeUnavailable
+	case errors.As(err, new(*spotifyx.CacheTimeoutError)):
+		return CodeUnavailable
 	case errors.As(err, &ce):
 		return ce.Code
 	case spotifyx.IsBadInput(err):

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	librespot "github.com/devgianlu/go-librespot"
@@ -88,15 +90,47 @@ func (m *Manager) Open(ctx context.Context, ref spotifyuri.Ref, startMs int64, b
 		return nil, err
 	}
 
-	var result *OpenResult
+	// The stream does not keep this context: go-librespot reads audio on a
+	// context of its own, so the deadline only bounds opening (openTimeout).
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, openTimeout)
+	defer cancel()
+
+	// Do can give up at the deadline while a result is being handed over:
+	// whichever side comes second closes it, so no stream is left open.
+	var (
+		resultMu  sync.Mutex
+		result    *OpenResult
+		abandoned bool
+	)
 	began := time.Now()
 	hitsBefore := m.cacheHits.Load()
 	err = m.Do(ctx, func(env *Env) error {
-		var err error
-		result, err = m.openOnce(ctx, env, ref, *id, startMs, bitrate)
+		r, err := m.openBounded(ctx, env, ref, *id, startMs, bitrate)
+		resultMu.Lock()
+		defer resultMu.Unlock()
+		if abandoned {
+			if r != nil {
+				r.Close()
+			}
+			return context.Canceled
+		}
+		result = r
 		return err
 	})
+	resultMu.Lock()
 	if err != nil {
+		abandoned = true
+		if result != nil {
+			result.Close()
+			result = nil
+		}
+	}
+	resultMu.Unlock()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+			err = &OpenTimeoutError{Limit: openTimeout, Err: err}
+		}
 		m.log.Warnf("open %s failed after %s: %v", ref.URI, time.Since(began).Round(time.Millisecond), err)
 		return nil, err
 	}
@@ -111,8 +145,67 @@ func (m *Manager) Open(ctx context.Context, ref spotifyuri.Ref, startMs int64, b
 	return result, nil
 }
 
+// OpenTimeoutError is an open that did not finish within its time limit.
+type OpenTimeoutError struct {
+	Limit time.Duration
+	Err   error
+}
+
+func (e *OpenTimeoutError) Error() string {
+	return fmt.Sprintf("Spotify did not answer within %s: %v", e.Limit, e.Err)
+}
+
+func (e *OpenTimeoutError) Unwrap() error { return e.Err }
+
+// openBounded runs openOnce but returns by ctx's deadline: parts of
+// go-librespot's stream setup take no context (the first CDN chunk, which can
+// stall for 43 s, and decoding up to the start position). Work still running
+// then keeps env in use until it ends, and closes what it opened. If it still
+// holds env's player then, the session gets a new player (renewPlayer), so
+// later opens do not wait for the stalled one.
+func (m *Manager) openBounded(ctx context.Context, env *Env, ref spotifyuri.Ref, id librespot.SpotifyId, startMs int64, bitrate int) (*OpenResult, error) {
+	type outcome struct {
+		result *OpenResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	hold := new(atomic.Bool)
+	octx := context.WithValue(ctx, streamHoldKey{}, hold)
+	env.acquire()
+	go func() {
+		defer env.release()
+		result, err := m.openOnce(octx, env, ref, id, startMs, bitrate)
+		if isKeyTimeout(err) {
+			// Here, where the outcome is certain: the caller may already
+			// have seen only its own deadline. go-librespot asked again on a
+			// new accesspoint connection; a fresh session lets the next open
+			// start over. (A second reset of the same session does nothing.)
+			if m.reset(env) {
+				m.log.WithError(err).Warnf("no audio key; replaced the Spotify session for the next request")
+			}
+		}
+		done <- outcome{result, err}
+	}()
+
+	select {
+	case o := <-done:
+		return o.result, o.err
+	case <-ctx.Done():
+		if hold.Load() {
+			m.renewPlayer(env)
+		}
+		go func() {
+			if o := <-done; o.result != nil {
+				o.result.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
 func (m *Manager) openOnce(ctx context.Context, env *Env, ref spotifyuri.Ref, id librespot.SpotifyId, startMs int64, bitrate int) (*OpenResult, error) {
 	startFrame := seek.FrameForMs(startMs)
+	loudness := m.startLoudness(ctx, env, id)
 
 	st, anchor, err := m.openAt(ctx, env, id, bitrate, startMs, startFrame)
 	if err != nil {
@@ -141,7 +234,7 @@ func (m *Manager) openOnce(ctx context.Context, env *Env, ref spotifyuri.Ref, id
 			if errors.Is(err, io.EOF) {
 				// The track is shorter than its metadata says; there is
 				// nothing left to send.
-				info := m.buildStreamInfo(ctx, env, ref, st)
+				info := m.buildStreamInfo(ctx, env, ref, st, loudness)
 				closeSource(st.Source)
 				return &OpenResult{
 					Info:       info,
@@ -156,7 +249,7 @@ func (m *Manager) openOnce(ctx context.Context, env *Env, ref spotifyuri.Ref, id
 		}
 	}
 
-	info := m.buildStreamInfo(ctx, env, ref, st)
+	info := m.buildStreamInfo(ctx, env, ref, st, loudness)
 	info.Playable = true
 
 	return &OpenResult{
@@ -238,8 +331,8 @@ func isSampleExactSeek(format metadatapb.AudioFile_Format) bool {
 
 // buildStreamInfo describes the stream that was actually opened, keeping the
 // requested URI even when Spotify relinked the track to an alternative.
-func (m *Manager) buildStreamInfo(ctx context.Context, env *Env, ref spotifyuri.Ref, st *player.Stream) TrackInfo {
-	meta := &trackMeta{Audio: m.audioFiles(ctx, env, st.Media.Id())}
+func (m *Manager) buildStreamInfo(ctx context.Context, env *Env, ref spotifyuri.Ref, st *player.Stream, loudness *loudnessFetch) TrackInfo {
+	meta := &trackMeta{Audio: loudness.get(ctx, m, env, st.Media.Id())}
 	if st.Media.IsTrack() {
 		meta.Track = st.Media.Track()
 	}
@@ -262,6 +355,39 @@ func (m *Manager) infoWithoutStream(ctx context.Context, env *Env, ref spotifyur
 		return TrackInfo{}, err
 	}
 	return BuildTrackInfo(ref.URI, metas[ref.URI], bitrate), nil
+}
+
+// loudnessFetch is the loudness metadata of the requested track, fetched while
+// the stream opens so that a slow open does not leave it too little time.
+type loudnessFetch struct {
+	id   librespot.SpotifyId
+	done chan struct{}
+	resp *audiofilespb.AudioFilesExtensionResponse
+}
+
+func (m *Manager) startLoudness(ctx context.Context, env *Env, id librespot.SpotifyId) *loudnessFetch {
+	f := &loudnessFetch{id: id, done: make(chan struct{})}
+	env.acquire()
+	go func() {
+		defer env.release()
+		defer close(f.done)
+		f.resp = m.audioFiles(ctx, env, id)
+	}()
+	return f
+}
+
+// get returns the metadata for id: the prefetched one, or, when Spotify
+// relinked the track to another id, a fresh fetch.
+func (f *loudnessFetch) get(ctx context.Context, m *Manager, env *Env, id librespot.SpotifyId) *audiofilespb.AudioFilesExtensionResponse {
+	if f == nil || id.Uri() != f.id.Uri() {
+		return m.audioFiles(ctx, env, id)
+	}
+	select {
+	case <-f.done:
+		return f.resp
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 // audioFiles fetches the loudness metadata of the resolved track. It is

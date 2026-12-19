@@ -172,7 +172,9 @@ func rootlistChangesRequest(username string, revision []byte, ops []*playlist4pb
 // idempotent: it is sent once, retried once on 409 with a freshly read
 // rootlist. build returns no ops when there is nothing to do; the reply is then
 // nil.
-func rootlistChange(ctx context.Context, env *Env, username string, dryRun bool,
+//
+// applied describes the change for a partial failure (noteApplied).
+func (m *Manager) rootlistChange(ctx context.Context, env *Env, username string, dryRun bool, applied string,
 	build func(*playlist4pb.SelectedListContent) ([]*playlist4pb.Op, error)) (*PlaylistRequest, error) {
 	sp := env.Session.Spclient()
 	for attempt := 0; ; attempt++ {
@@ -198,6 +200,9 @@ func rootlistChange(ctx context.Context, env *Env, username string, dryRun bool,
 		resp, err := sendOnce(ctx, sp, req, nil)
 		if err != nil {
 			return nil, err
+		}
+		if resp.StatusCode == http.StatusOK {
+			m.noteApplied(ctx, applied)
 		}
 		data := readBody(resp)
 		_ = resp.Body.Close()
@@ -246,7 +251,7 @@ func (m *Manager) Following(ctx context.Context, rawURIs []string) ([]bool, erro
 	var flags []bool
 	err = m.Do(ctx, func(env *Env) error {
 		sp := env.Session.Spclient()
-		username := env.Session.Username()
+		username := env.Username
 
 		artistSet := make(map[string]bool)
 		if len(artists) > 0 {
@@ -282,7 +287,11 @@ func (m *Manager) Following(ctx context.Context, rawURIs []string) ([]bool, erro
 		flags = followedFlags(targets, artistSet, albumSet, rootlist)
 		return nil
 	})
-	return flags, err
+	if err != nil {
+		// fn may still be running (run gave up at the deadline).
+		return nil, err
+	}
+	return flags, nil
 }
 
 // SetFollow follows (adds artists/albums to the collection sets and playlists
@@ -298,15 +307,20 @@ func (m *Manager) SetFollow(ctx context.Context, rawURIs []string, follow, dryRu
 	var requests []*PlaylistRequest
 	err = m.Do(ctx, func(env *Env) error {
 		sp := env.Session.Spclient()
-		username := env.Session.Username()
+		username := env.Username
 
+		artistsDone, albumsDone, playlistsDone := "the artists were followed", "the albums were saved", "the playlists were followed"
+		if !follow {
+			artistsDone, albumsDone, playlistsDone = "the artists were unfollowed", "the albums were removed from the library", "the playlists were unfollowed"
+		}
 		for _, group := range []struct {
 			what    string
 			set     string
 			targets []followTarget
+			applied string
 		}{
-			{"the artist follow", spclient.CollectionSetArtists, artists},
-			{"the album save", spclient.CollectionSetLikedSongs, albums},
+			{"the artist follow", spclient.CollectionSetArtists, artists, artistsDone},
+			{"the album save", spclient.CollectionSetLikedSongs, albums, albumsDone},
 		} {
 			if len(group.targets) == 0 {
 				continue
@@ -324,6 +338,11 @@ func (m *Manager) SetFollow(ctx context.Context, rawURIs []string, follow, dryRu
 			if err != nil {
 				return err
 			}
+			if resp.StatusCode == http.StatusOK {
+				// Applied: a later group failing must not resend this one,
+				// and the library shows it.
+				m.noteApplied(ctx, group.applied)
+			}
 			data := readBody(resp)
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
@@ -334,7 +353,7 @@ func (m *Manager) SetFollow(ctx context.Context, rawURIs []string, follow, dryRu
 		if len(playlists) == 0 {
 			return nil
 		}
-		req, err := rootlistChange(ctx, env, username, dryRun, func(rl *playlist4pb.SelectedListContent) ([]*playlist4pb.Op, error) {
+		req, err := m.rootlistChange(ctx, env, username, dryRun, playlistsDone, func(rl *playlist4pb.SelectedListContent) ([]*playlist4pb.Op, error) {
 			if follow {
 				var add []string
 				for _, t := range playlists {

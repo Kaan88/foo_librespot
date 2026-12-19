@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include "spotify_playlists.h"
+#include "liked_cache.h"
 
 #include "component_helpers.h"
 #include "config.h"
@@ -14,6 +15,7 @@
 #include <SDK/popup_message.h>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -274,6 +276,56 @@ std::vector<tracked_playlist> list_tracked_playlists() {
 
 namespace {
 
+// Liked Songs: spotify:user:<name>:collection.
+constexpr const char* kAccountChangedNothingApplied =
+	"Spotify: the account changed meanwhile; nothing was applied";
+
+bool is_collection_uri(const std::string& uri) {
+	return uri.rfind("spotify:user:", 0) == 0 && uri.size() > 24 &&
+		uri.compare(uri.size() - 11, 11, ":collection") == 0;
+}
+
+bool equal_ignoring_case(const std::string& a, const std::string& b) {
+	if (a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i) {
+		const unsigned char x = static_cast<unsigned char>(a[i]);
+		const unsigned char y = static_cast<unsigned char>(b[i]);
+		if (x != y && !(x < 128 && y < 128 && std::tolower(x) == std::tolower(y))) return false;
+	}
+	return true;
+}
+
+// Spotify percent-encodes some user names in URIs (a tracked URI from
+// Recently played), the bridge builds them from the raw name.
+std::string percent_decoded(const std::string& text) {
+	std::string out;
+	out.reserve(text.size());
+	for (size_t i = 0; i < text.size(); ++i) {
+		if (text[i] == '%' && i + 2 < text.size() && std::isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+			std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+			out += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+			i += 2;
+		} else {
+			out += text[i];
+		}
+	}
+	return out;
+}
+
+// Liked Songs resolve to the logged-in account's: a tracked
+// spotify:user:<name>:collection of another account must not get them. Empty
+// when `resolved` may be applied to `target_uri`.
+std::string collection_owner_error(const std::string& target_uri, const context_info& resolved) {
+	if (!is_collection_uri(target_uri)) return std::string();
+	if (!resolved.uri.empty() &&
+		equal_ignoring_case(percent_decoded(resolved.uri), percent_decoded(target_uri))) {
+		return std::string();
+	}
+	if (resolved.uri.empty()) return "Spotify: the bridge did not say whose Liked Songs these are";
+	return "Spotify: these Liked Songs belong to another account than the one logged in" +
+		(resolved.owner.empty() ? std::string() : " (" + resolved.owner + ")");
+}
+
 // Renames a synced playlist after a rename on Spotify. A playlist the user
 // renamed locally keeps its name: it is only renamed while it still carries
 // the name this component gave it (or, for playlists synced before the name
@@ -352,6 +404,10 @@ void apply_tracks(t_size playlist, const std::string& revision,
 	}
 
 	preload_tracks(plan.insert, byUri);
+
+	// Until the edit below has fully succeeded, the copy is no revision's:
+	// a failed step must not leave the old revision on changed contents.
+	playlist_manager_v2::get()->playlist_remove_property(playlist, kPlaylistRevisionGuid);
 
 	// The sync is the one writer a synced playlist's lock lets through.
 	synced_playlist_edit allow;
@@ -472,7 +528,13 @@ apply_result apply_context(const std::string& context_uri, const std::string& na
 		return result;
 	}
 
+	// The contents change: a library revision stored by an earlier timed
+	// sync no longer says they are current (the timed sync stores it again).
+	playlist_manager_v2::get()->playlist_remove_property(playlist, kPlaylistListRevisionGuid);
 	apply_tracks(playlist, revision, tracks, result);
+	// A failed edit is not a usable playlist: a manual open must not report
+	// it opened (or play it), as the sync already does not.
+	if (!result.error.empty()) result.valid = false;
 	return result;
 }
 
@@ -486,6 +548,19 @@ bool detach_playlist(t_size playlist) {
 	manager->playlist_remove_property(playlist, kPlaylistNameGuid);
 	manager->playlist_remove_property(playlist, kPlaylistListRevisionGuid);
 	return detached;
+}
+
+std::string liked_songs_owner_error(const std::string& target_uri, const context_info& resolved) {
+	return collection_owner_error(target_uri, resolved);
+}
+
+bool is_liked_songs_uri(const std::string& uri) { return is_collection_uri(uri); }
+
+void forget_playlist_revisions(t_size playlist) {
+	if (playlist == pfc::infinite_size) return;
+	playlist_manager_v2::ptr manager = playlist_manager_v2::get();
+	manager->playlist_remove_property(playlist, kPlaylistRevisionGuid);
+	manager->playlist_remove_property(playlist, kPlaylistListRevisionGuid);
 }
 
 bool detach_active_playlist() {
@@ -548,14 +623,16 @@ void open_context_async(const std::string& context_uri, const std::string& name,
 	}
 
 	cancel = with_app_cancel(cancel);
-	fb2k::splitTask([context_uri, name, play, force, done, cancel] {
+	const unsigned account = liked_cache_account();
+	fb2k::splitTask([context_uri, name, play, force, done, cancel, account] {
 		resolve_result resolved;
 		std::string error;
 		try {
 			ensure_bridge_started(fb2k::mainAborter());
 			bridge_client client;
 			resolved = client.resolve_context(context_uri, cancel);
-			if (resolved.tracks.empty() && resolved.context.name.empty()) {
+			error = collection_owner_error(context_uri, resolved.context);
+			if (error.empty() && resolved.tracks.empty() && resolved.context.name.empty()) {
 				error = "Spotify: no tracks found";
 			}
 		} catch (const cancelled&) {
@@ -565,9 +642,17 @@ void open_context_async(const std::string& context_uri, const std::string& name,
 		}
 		if (app_is_quitting()) return;
 
-		fb2k::inMainThread([context_uri, name, play, force, done, resolved, error] {
+		fb2k::inMainThread([context_uri, name, play, force, done, resolved, error, account, cancel] {
+			// Superseded (a later open) or its panel closed meanwhile: as when
+			// that happens during the request, nothing is applied.
+			if (cancel.aborted()) return;
 			if (!error.empty()) {
 				if (done) done(false, error, pfc::infinite_size);
+				return;
+			}
+			// Liked Songs read for an account logged out meanwhile.
+			if (is_collection_uri(context_uri) && account != liked_cache_account()) {
+				if (done) done(false, kAccountChangedNothingApplied, pfc::infinite_size);
 				return;
 			}
 			const std::string displayName =
@@ -592,14 +677,22 @@ void open_context_async(const std::string& context_uri, const std::string& name,
 void add_context_to_active_async(const std::string& context_uri, operation_done done,
 	cancel_token cancel) {
 	cancel = with_app_cancel(cancel);
-	fb2k::splitTask([context_uri, done, cancel] {
+	const unsigned account = liked_cache_account();
+	fb2k::splitTask([context_uri, done, cancel, account] {
 		std::vector<track_info> tracks;
 		std::string error;
 		try {
 			ensure_bridge_started(fb2k::mainAborter());
 			bridge_client client;
-			tracks = client.resolve(context_uri, cancel);
-			if (tracks.empty()) error = "Spotify: no tracks found";
+			if (is_collection_uri(context_uri)) {
+				// Liked Songs resolve to the logged-in account's.
+				resolve_result resolved = client.resolve_context(context_uri, cancel);
+				error = collection_owner_error(context_uri, resolved.context);
+				if (error.empty()) tracks = std::move(resolved.tracks);
+			} else {
+				tracks = client.resolve(context_uri, cancel);
+			}
+			if (error.empty() && tracks.empty()) error = "Spotify: no tracks found";
 		} catch (const cancelled&) {
 			return;
 		} catch (const std::exception& failure) {
@@ -607,9 +700,14 @@ void add_context_to_active_async(const std::string& context_uri, operation_done 
 		}
 		if (app_is_quitting()) return;
 
-		fb2k::inMainThread([tracks, done, error] {
+		fb2k::inMainThread([context_uri, tracks, done, error, account] {
 			if (!error.empty()) {
 				if (done) done(false, error, pfc::infinite_size);
+				return;
+			}
+			// Liked Songs read for an account logged out meanwhile.
+			if (is_collection_uri(context_uri) && account != liked_cache_account()) {
+				if (done) done(false, kAccountChangedNothingApplied, pfc::infinite_size);
 				return;
 			}
 			std::string insertError;
@@ -643,7 +741,8 @@ void open_snapshot_async(const std::string& key, const std::string& name,
 		}
 		if (app_is_quitting()) return;
 
-		fb2k::inMainThread([done, resolved, error, play] {
+		fb2k::inMainThread([done, resolved, error, play, cancel] {
+			if (cancel.aborted()) return; // superseded or closed meanwhile
 			if (!error.empty()) {
 				if (done) done(false, error, pfc::infinite_size);
 				return;
@@ -663,18 +762,43 @@ void open_snapshot_async(const std::string& key, const std::string& name,
 	});
 }
 
+namespace {
+
+std::atomic<bool> g_sync_running{ false };
+// A sync asked for while one runs is not dropped: one more run follows (a
+// full one if any such request did not check revisions first).
+std::atomic<bool> g_sync_again{ false };
+std::atomic<bool> g_sync_again_full{ false };
+
+void end_sync_run() {
+	g_sync_running = false;
+	if (!g_sync_again.exchange(false) || app_is_quitting()) return;
+	const bool full = g_sync_again_full.exchange(false);
+	fb2k::inMainThread([full] { sync_all_tracked_async(!full); });
+}
+
+} // namespace
+
 void sync_all_tracked_async(bool check_revisions_first) {
-	static std::atomic<bool> running{ false };
+	// Noted before the check, so a run ending meanwhile still sees it.
+	if (!check_revisions_first) g_sync_again_full = true;
+	g_sync_again = true;
 	bool expected = false;
-	if (!running.compare_exchange_strong(expected, true)) return;
+	if (!g_sync_running.compare_exchange_strong(expected, true)) return;
+	// This run reads the tracked playlists after every request so far, and is
+	// a full one if any of them asked for that.
+	g_sync_again = false;
+	if (g_sync_again_full.exchange(false)) check_revisions_first = false;
 
 	const std::vector<tracked_playlist> tracked = list_tracked_playlists();
 	if (tracked.empty() || app_is_quitting()) {
-		running = false;
+		end_sync_run();
 		return;
 	}
 
-	fb2k::splitTask([tracked, check_revisions_first] {
+	// The account the run reads for (see liked_cache_account).
+	const unsigned account = liked_cache_account();
+	fb2k::splitTask([tracked, check_revisions_first, account] {
 		struct outcome {
 			tracked_playlist target;
 			resolve_result resolved;
@@ -705,7 +829,7 @@ void sync_all_tracked_async(bool check_revisions_first) {
 				}
 			} catch (const cancelled&) {
 				// Quitting. Not a std::exception: it must not leave the task.
-				running = false;
+				end_sync_run();
 				return;
 			} catch (const std::exception&) {
 				listed.clear(); // fall back to resolving everything
@@ -714,7 +838,7 @@ void sync_all_tracked_async(bool check_revisions_first) {
 
 		for (const tracked_playlist& target : tracked) {
 			if (app_is_quitting()) {
-				running = false;
+				end_sync_run();
 				return;
 			}
 			outcome result;
@@ -733,8 +857,10 @@ void sync_all_tracked_async(bool check_revisions_first) {
 				ensure_bridge_started(fb2k::mainAborter());
 				bridge_client client;
 				result.resolved = client.resolve_context(target.context_uri, cancel);
+				result.error = collection_owner_error(target.context_uri, result.resolved.context);
+				if (!result.error.empty()) result.resolved = {};
 			} catch (const cancelled&) {
-				running = false;
+				end_sync_run();
 				return;
 			} catch (const std::exception& failure) {
 				result.error = user_error_message(failure);
@@ -744,11 +870,24 @@ void sync_all_tracked_async(bool check_revisions_first) {
 			outcomes.push_back(std::move(result));
 		}
 
-		fb2k::inMainThread([outcomes] {
+		fb2k::inMainThread([outcomes, account] {
 			size_t changed = 0;
 			size_t failed = 0;
 			size_t skipped = 0;
 			for (const auto& outcome : outcomes) {
+				// Logged out or in meanwhile (also while an earlier playlist
+				// of this run was applied: a login or logout worker changes
+				// the account at any time): the rest was read for the last
+				// account (its Liked Songs in particular). Not applied, and
+				// read again in full for the current one.
+				if (account != liked_cache_account()) {
+					console::print("foo_librespot: the Spotify account changed during a sync; "
+								   "the rest of it was not applied, syncing again");
+					g_sync_again_full = true;
+					g_sync_again = true;
+					end_sync_run();
+					return;
+				}
 				if (!outcome.error.empty()) {
 					++failed;
 					console::print("foo_librespot: sync failed for ", outcome.target.context_uri.c_str(),
@@ -773,8 +912,14 @@ void sync_all_tracked_async(bool check_revisions_first) {
 					continue;
 				}
 				if (applied.changed) ++changed;
-				if (!outcome.list_revision.empty()) {
-					set_property(applied.playlist, kPlaylistListRevisionGuid, outcome.list_revision);
+				// Liked Songs: the revision of what was applied (the library's
+				// is the same hash, but read earlier: it may describe other
+				// contents, and then skip a refresh that is needed).
+				const std::string& listRevision = is_collection_uri(outcome.target.context_uri)
+					? outcome.resolved.context.revision
+					: outcome.list_revision;
+				if (!listRevision.empty()) {
+					set_property(applied.playlist, kPlaylistListRevisionGuid, listRevision);
 				}
 			}
 			const std::string skippedText = skipped == 0
@@ -783,7 +928,7 @@ void sync_all_tracked_async(bool check_revisions_first) {
 			console::print("foo_librespot: synced ", std::to_string(outcomes.size()).c_str(),
 				" Spotify playlist(s), ", std::to_string(changed).c_str(), " changed",
 				skippedText.c_str(), failed == 0 ? "" : ", some failed (see above)");
-			running = false;
+			end_sync_run();
 		});
 	});
 }
